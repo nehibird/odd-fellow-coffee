@@ -9,3 +9,11 @@ data/
 
 # Local MCP server config — contains plaintext API keys
 .mcp.json
+
+# 2026-12-03: .env was ignored but .env.bak-* was NOT, so two files holding live
+# Stripe/webhook secrets sat untracked and would have been swept into any `git add -A`.
+.env.bak*
+*.bak-*
+
+# Customer/product uploads are runtime data, not source.
+uploads/
