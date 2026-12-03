@@ -12,11 +12,11 @@
 				odd fellow <span class="mt-2 block font-semibold text-medium-carmine">coffee roasters</span>
 			</h1>
 			<h2 class="pb-8 text-sm font-bold md:pt-8 lg:text-base">
-				Beans for the brew and bread for the soul
+				Beans for the brew, roasted with care
 			</h2>
 			<ul class="list-inside list-disc pb-10 text-sm font-normal lg:text-base">
-				<li>Freshly prepared homemade sourdough bread</li>
-				<li class="pt-6">Freshly roasted coffee beans</li>
+				<li>Freshly roasted coffee beans</li>
+				<li class="pt-6">Ground to order — whole bean, drip, French press or espresso</li>
 			</ul>
 			<div
 				class="relative mx-4 hidden w-[120px] rounded-full bg-black px-5 py-3 text-white duration-200 ease-in-out hover:bg-medium-carmine md:block"
@@ -46,16 +46,6 @@
 					alt="banner 1"
 					class="h-full w-full rounded-full object-cover"
 				/>
-				<!-- <div class="absolute -top-32 right-0 hidden md:block">
-					<p class="rounded-full border border-black px-5 py-2 text-sm capitalize text-black/70">
-						coffee beans
-					</p>
-					<p
-						class="my-4 rounded-full border border-black bg-black px-5 py-2 text-sm capitalize text-white"
-					>
-						artisan bread
-					</p>
-				</div> -->
 				<div
 					class="absolute -bottom-10 left-1/2 h-2 w-6 -translate-x-1/2 transform rounded-full bg-medium-carmine"
 				></div>

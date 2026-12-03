@@ -9,7 +9,7 @@
 		<h2 class="pt-4 text-2xl font-semibold">2. Orders & Payment</h2>
 		<p>All prices are listed in USD. Payment is processed securely via Stripe. Orders are confirmed once payment is successfully processed. We reserve the right to cancel orders if products become unavailable.</p>
 
-		<h2 class="pt-4 text-2xl font-semibold">3. Sourdough Drops</h2>
+		<h2 class="pt-4 text-2xl font-semibold">3. Limited Drops</h2>
 		<p>Drop items are limited quantity and sold on a first-come, first-served basis. Inventory is reserved at checkout and released if checkout is not completed. All drop sales are final.</p>
 
 		<h2 class="pt-4 text-2xl font-semibold">4. Subscriptions</h2>

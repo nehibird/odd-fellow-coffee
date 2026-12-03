@@ -27,14 +27,13 @@
 			/>
 		</div>
 		<p class="order-3 col-span-1 text-base md:col-span-3">
-			Welcome to Odd Fellow Coffee Roasters, where every Monday means freshly roasted coffee beans
-			and hand-crafted sourdough bread. Caleb roasts the coffee, Deborah bakes the bread, and
-			together we’re committed to bringing you simple, quality goods made with care. Orders open
-			each Monday—just choose your favorite and we’ll take care of the rest. We’re proud to be part
-			of Oklahoma’s growing community of makers, growers, and neighbors who value quality over
-			convenience. Odd Fellow isn’t just about what we make—it’s about who we make it for. Whether
-			you’re down the road or across the state, we’re honored to share a little bit of our home with
-			yours
+			Welcome to Odd Fellow Coffee Roasters, where every week means freshly roasted coffee beans.
+			Caleb roasts in small batches right here at home, and we’re committed to bringing you simple,
+			quality goods made with care. Order any time—just choose your size and grind, and we’ll take
+			care of the rest. We’re proud to be part of Oklahoma’s growing community of makers, growers,
+			and neighbors who value quality over convenience. Odd Fellow isn’t just about what we
+			make—it’s about who we make it for. Whether you’re down the road or across the state, we’re
+			honored to share a little bit of our home with yours
 		</p>
 	</div>
 </section>

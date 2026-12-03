@@ -4,7 +4,9 @@
 	export let data;
 	$: products = data.products;
 	let activeCategory = 'all';
-	const categories = ['all', 'coffee', 'bakery'];
+	// Derived from what is actually for sale. Every bakery row is inactive while
+	// bread is paused, and a hardcoded 'bakery' tab rendered an empty shelf.
+	$: categories = ['all', ...Array.from(new Set(products.map((p: any) => p.category)))];
 
 	$: filtered = activeCategory === 'all' ? products : products.filter((p: any) => p.category === activeCategory);
 </script>
@@ -17,18 +19,20 @@
 	<h1 class="text-4xl">
 		<span class="text-medium-carmine">S</span>hop
 	</h1>
-	<p class="mt-2 text-gray-600">Fresh roasted coffee and homemade sourdough — order for pickup or subscribe.</p>
+	<p class="mt-2 text-gray-600">Fresh roasted coffee, ground to order — shipped anywhere or picked up locally.</p>
 
-	<div class="mt-6 flex gap-3">
-		{#each categories as cat}
-			<button
-				class="rounded-full px-5 py-1.5 text-sm capitalize transition-colors {activeCategory === cat ? 'bg-black text-white' : 'bg-gray-100 hover:bg-gray-200'}"
-				on:click={() => (activeCategory = cat)}
-			>
-				{cat === 'all' ? 'All' : cat}
-			</button>
-		{/each}
-	</div>
+	{#if categories.length > 2}
+		<div class="mt-6 flex gap-3">
+			{#each categories as cat}
+				<button
+					class="rounded-full px-5 py-1.5 text-sm capitalize transition-colors {activeCategory === cat ? 'bg-black text-white' : 'bg-gray-100 hover:bg-gray-200'}"
+					on:click={() => (activeCategory = cat)}
+				>
+					{cat === 'all' ? 'All' : cat}
+				</button>
+			{/each}
+		</div>
+	{/if}
 
 	<div class="mt-8 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
 		{#each filtered as product (product.id)}
