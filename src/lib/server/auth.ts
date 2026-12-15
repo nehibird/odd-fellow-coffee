@@ -1,6 +1,7 @@
 import { ADMIN_USERNAME, ADMIN_PASSWORD, SITE_URL } from '$env/static/private';
 import type { Cookies } from '@sveltejs/kit';
 import { randomBytes, timingSafeEqual } from 'crypto';
+import { createRateLimiter } from './ratelimit';
 
 const SESSION_NAME = 'ofc_admin_session';
 const MAX_SESSIONS = 100;
@@ -9,11 +10,37 @@ const isSecure = SITE_URL?.startsWith('https');
 // Sessions with expiry
 const sessions = new Map<string, number>(); // token -> expires_at (ms)
 
-// Rate limiting: IP -> { attempts, blockedUntil }
-const loginAttempts = new Map<string, { count: number; blockedUntil: number }>();
+/**
+ * Failed-login throttle, now backed by the shared limiter in `./ratelimit`.
+ *
+ * The hand-rolled version this replaces had two defects:
+ *
+ *  1. THE 15-MINUTE LOCKOUT DID NOT LAST 15 MINUTES. A `setTimeout` armed on the
+ *     FIRST failed attempt deleted the whole record once the 5-minute window
+ *     elapsed — including the block the fifth failure had just set. The lockout
+ *     therefore expired at most 5 minutes after the first attempt, giving an
+ *     attacker 5 fresh guesses every 5 minutes instead of every 15.
+ *  2. THE MAP WAS UNBOUNDED and left a timer per IP, so any number of distinct
+ *     source addresses could grow it without limit.
+ *
+ * Behaviour is otherwise unchanged: 5 attempts, then refused, and a successful
+ * login clears the count.
+ *
+ * ⚠️ THE KEY MATTERS MORE THAN THE WINDOW. Making the lockout actually last is a
+ * regression unless the caller throttles on the real client — `getClientAddress()`
+ * returns the peer address, which behind nginx is the same for everybody, so a
+ * working 15-minute lockout on a global bucket is a denial of service with five
+ * cheap requests. The login route keys on `clientThrottleKey` for that reason.
+ */
 const MAX_ATTEMPTS = 5;
 const BLOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const ATTEMPT_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+
+const loginLimiter = createRateLimiter({
+	limit: MAX_ATTEMPTS,
+	windowMs: ATTEMPT_WINDOW_MS,
+	blockMs: BLOCK_DURATION_MS
+});
 
 function cleanupSessions() {
 	const now = Date.now();
@@ -23,37 +50,18 @@ function cleanupSessions() {
 }
 
 export function checkRateLimit(ip: string): { allowed: boolean; retryAfterSecs?: number } {
-	const now = Date.now();
-	const record = loginAttempts.get(ip);
-	if (record) {
-		if (record.blockedUntil > now) {
-			return { allowed: false, retryAfterSecs: Math.ceil((record.blockedUntil - now) / 1000) };
-		}
-		// Reset if window expired
-		if (record.blockedUntil < now && record.count >= MAX_ATTEMPTS) {
-			loginAttempts.delete(ip);
-		}
-	}
-	return { allowed: true };
+	const result = loginLimiter.check(ip);
+	return result.allowed
+		? { allowed: true }
+		: { allowed: false, retryAfterSecs: result.retryAfterSecs };
 }
 
 function recordFailedAttempt(ip: string) {
-	const now = Date.now();
-	const record = loginAttempts.get(ip);
-	if (record) {
-		record.count += 1;
-		if (record.count >= MAX_ATTEMPTS) {
-			record.blockedUntil = now + BLOCK_DURATION_MS;
-		}
-	} else {
-		loginAttempts.set(ip, { count: 1, blockedUntil: 0 });
-		// Auto-cleanup after window
-		setTimeout(() => loginAttempts.delete(ip), ATTEMPT_WINDOW_MS);
-	}
+	loginLimiter.hit(ip);
 }
 
 function clearAttempts(ip: string) {
-	loginAttempts.delete(ip);
+	loginLimiter.reset(ip);
 }
 
 function safeCompare(a: string, b: string): boolean {

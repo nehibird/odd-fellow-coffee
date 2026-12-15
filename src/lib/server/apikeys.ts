@@ -109,7 +109,15 @@ export interface ApiKey {
 
 export type VerifyFailure = 'malformed' | 'unknown' | 'revoked' | 'expired';
 
-export type VerifyResult = { ok: true; key: ApiKey } | { ok: false; reason: VerifyFailure };
+export type VerifyResult =
+	| { ok: true; key: ApiKey }
+	/**
+	 * `keyId` is present for `revoked` and `expired` only — those are reached
+	 * ONLY after `timingSafeEqual` has already proven the secret, so naming the
+	 * key discloses nothing to a caller who does not hold it. It lets a refusal be
+	 * audited and rate-limited against the key that caused it.
+	 */
+	| { ok: false; reason: VerifyFailure; keyId?: number };
 
 export interface MintOptions {
 	name: string;
@@ -337,7 +345,7 @@ export function verifyKey(
 	}
 
 	const key = rowToKey(row);
-	if (key.status !== ACTIVE) return { ok: false, reason: 'revoked' };
+	if (key.status !== ACTIVE) return { ok: false, reason: 'revoked', keyId: key.id };
 
 	if (key.expiresAt) {
 		const expiresMs = Date.parse(key.expiresAt);
@@ -346,7 +354,7 @@ export function verifyKey(
 		// permanent key. Mint-time validation blocks the usual routes in, but a row
 		// edited by hand or written by the Express admin must not slip through.
 		if (Number.isNaN(expiresMs) || expiresMs <= now.getTime()) {
-			return { ok: false, reason: 'expired' };
+			return { ok: false, reason: 'expired', keyId: key.id };
 		}
 	}
 
@@ -427,6 +435,32 @@ export function mintDelegatedKey(
 		parentKeyId: caller.id,
 		createdByKeyId: caller.id
 	});
+}
+
+/**
+ * The oldest ancestor of a key, or the key itself if it has no parent.
+ *
+ * Needed because a per-key money budget is multiplied by delegation: a key
+ * holding `keys:create` alongside `charges:create` can mint N children, each a
+ * legitimate strict subset of itself, and collect N times the charge allowance.
+ * Keying the money bucket on the root closes that, so a delegation tree shares
+ * one budget however deep it goes.
+ *
+ * `UNION` (not `UNION ALL`) terminates on a cycle.
+ */
+export function rootKeyId(db: Database.Database, id: number): number {
+	const row = db
+		.prepare(
+			`WITH RECURSIVE chain(id, parent_key_id, depth) AS (
+			   SELECT id, parent_key_id, 0 FROM api_keys WHERE id = ?
+			   UNION
+			   SELECT k.id, k.parent_key_id, c.depth + 1
+			     FROM api_keys k JOIN chain c ON k.id = c.parent_key_id
+			 )
+			 SELECT id FROM chain ORDER BY depth DESC LIMIT 1`
+		)
+		.get(id) as { id: number } | undefined;
+	return row ? Number(row.id) : id;
 }
 
 /** All keys, for the management endpoint. Never includes the hash. */

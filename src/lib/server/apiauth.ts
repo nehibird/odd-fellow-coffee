@@ -1,0 +1,337 @@
+/**
+ * Authentication, authorization, rate limiting and auditing for `/api/v1`.
+ *
+ * The logic lives here rather than in the route files so vitest can reach it —
+ * `vitest.config.ts` only collects `src/lib/server/**`. Routes stay thin.
+ *
+ * 401 AND 403 ARE DELIBERATELY DISTINCT. 401 means "I do not know you": no
+ * credentials, a malformed token, an unknown secret, a revoked or expired key.
+ * 403 means "I know exactly who you are and you may not do this". Collapsing them
+ * — which is a common shortcut — makes a scope misconfiguration indistinguishable
+ * from an auth outage, and it is the difference between "fix the key" and "grant
+ * the scope" when Caleb calls.
+ *
+ * A wrong secret and an unknown prefix both answer `invalid_key`, because
+ * `verifyKey` deliberately does not distinguish them either.
+ */
+import { randomUUID } from 'crypto';
+import type Database from 'better-sqlite3';
+import { verifyKey, hasScope, isValidScope, rootKeyId, type ApiKey } from './apikeys';
+import { createRateLimiter, type RateLimiter } from './ratelimit';
+
+/** Ordinary endpoints. Generous: this is abuse control, not quota. */
+export const API_RATE_LIMIT_PER_MIN = 120;
+/** Money endpoints. Tight on purpose — no legitimate caller charges 10x a minute. */
+export const MONEY_RATE_LIMIT_PER_MIN = 10;
+
+/**
+ * Pass this when an endpoint needs a valid key but NO permission (whoami).
+ *
+ * It is a sentinel rather than `null` because the old signature treated ANY
+ * falsy value as "no scope required". A route written as
+ * `authorize(db, h, SCOPE_FOR[resource])` whose lookup misses would have
+ * performed no authorization at all — a key holding only `products:read` would
+ * have passed the guard on a price-write endpoint, silently, with nothing thrown
+ * and nothing logged. Anything that is neither this sentinel nor a declared scope
+ * is now a programmer error and throws.
+ */
+export const NO_SCOPE = '\u0000no-scope' as const;
+
+export interface ApiLimiters {
+	api: RateLimiter;
+	money: RateLimiter;
+	/** Coalesces refusal audit rows — see `authorize`. */
+	refusalAudit: RateLimiter;
+}
+
+/**
+ * At most one audit row per key per refusal reason per this many minutes.
+ * A revoked key presented 50,000 times should leave evidence, not 50,000 rows and
+ * 50,000 write-lock acquisitions.
+ */
+const REFUSAL_AUDIT_COALESCE_MINUTES = 5;
+
+/** A fresh set of limiters. Tests get their own; production shares one module-level set. */
+export function createApiLimiters(): ApiLimiters {
+	return {
+		api: createRateLimiter({ limit: API_RATE_LIMIT_PER_MIN, windowMs: 60_000 }),
+		money: createRateLimiter({ limit: MONEY_RATE_LIMIT_PER_MIN, windowMs: 60_000 }),
+		refusalAudit: createRateLimiter({
+			limit: 1,
+			windowMs: REFUSAL_AUDIT_COALESCE_MINUTES * 60_000
+		})
+	};
+}
+
+const defaultLimiters = createApiLimiters();
+
+export type AuthFailureCode =
+	| 'missing_credentials'
+	| 'invalid_key'
+	| 'revoked_key'
+	| 'expired_key'
+	| 'insufficient_scope'
+	| 'rate_limited';
+
+export type AuthOutcome =
+	| { ok: true; key: ApiKey }
+	| {
+			ok: false;
+			status: 401 | 403 | 429;
+			code: AuthFailureCode;
+			message: string;
+			retryAfterSecs?: number;
+			/** Present whenever the secret was proven, so a refusal can be attributed. */
+			keyId?: number;
+	  };
+
+/** Extract the token from an `Authorization: Bearer <token>` header. */
+export function parseBearer(header: string | null | undefined): string | null {
+	if (typeof header !== 'string') return null;
+	const match = header.match(/^\s*Bearer\s+(\S+)\s*$/i);
+	return match ? match[1] : null;
+}
+
+export interface AuthorizeOptions {
+	limiters?: ApiLimiters;
+	now?: Date;
+	/** Use the tighter money budget. */
+	money?: boolean;
+	/** Supply both to have refusals recorded in `api_key_audit`. */
+	method?: string;
+	path?: string;
+}
+
+/**
+ * Authenticate, rate limit, then authorize.
+ *
+ * Order matters and is not arbitrary:
+ *   1. VERIFY first, because the limiter is keyed on the key's id — there is
+ *      nothing to count an unauthenticated request against. An anonymous flood is
+ *      the reverse proxy's problem, and crucially it must not be able to drain a
+ *      real key's allowance.
+ *   2. COUNT before checking the scope, so a key fishing for endpoints it cannot
+ *      use still burns its budget. Counting only successes would leave probing
+ *      free.
+ *   3. SCOPE last, so a 429 preempts a 403 — being over budget is the more
+ *      actionable answer.
+ */
+export function authorize(
+	db: Database.Database,
+	authHeader: string | null | undefined,
+	requiredScope: string,
+	opts: AuthorizeOptions = {}
+): AuthOutcome {
+	const limiters = opts.limiters ?? defaultLimiters;
+	const now = opts.now ?? new Date();
+
+	// A scope that is neither the sentinel nor a declared scope is a bug in the
+	// caller, not a request to skip authorization. Throwing is correct: a 500 is
+	// vastly preferable to silently serving an unauthorized mutation. This also
+	// catches a typo'd scope string, which would otherwise fail closed invisibly.
+	if (requiredScope !== NO_SCOPE && !isValidScope(requiredScope)) {
+		throw new Error(`authorize() called with an unknown scope: ${JSON.stringify(requiredScope)}`);
+	}
+
+	/** Record a refusal once per key per reason per coalescing window. */
+	const auditRefusal = (keyId: number, code: AuthFailureCode, status: number) => {
+		if (!opts.method || !opts.path) return;
+		if (!limiters.refusalAudit.hit(`${keyId}:${code}`, now).allowed) return;
+		recordAudit(db, {
+			keyId,
+			method: opts.method,
+			path: opts.path,
+			scopeUsed: requiredScope === NO_SCOPE ? null : requiredScope,
+			statusCode: status,
+			after: { refused: code, coalesced_window_minutes: REFUSAL_AUDIT_COALESCE_MINUTES }
+		});
+	};
+
+	const token = parseBearer(authHeader);
+	if (!token) {
+		return {
+			ok: false,
+			status: 401,
+			code: 'missing_credentials',
+			message: 'Authorization: Bearer <key> is required.'
+		};
+	}
+
+	const verified = verifyKey(db, token, now);
+	if (!verified.ok) {
+		// Refusals where the secret WAS proven are attributable and worth recording:
+		// a leaked key that keeps being used after revocation should leave evidence,
+		// which was the whole argument for keeping 401 and 403 distinct.
+		if (verified.reason === 'revoked') {
+			if (verified.keyId) auditRefusal(verified.keyId, 'revoked_key', 401);
+			return {
+				ok: false,
+				status: 401,
+				code: 'revoked_key',
+				message: 'This key was revoked.',
+				keyId: verified.keyId
+			};
+		}
+		if (verified.reason === 'expired') {
+			if (verified.keyId) auditRefusal(verified.keyId, 'expired_key', 401);
+			return {
+				ok: false,
+				status: 401,
+				code: 'expired_key',
+				message: 'This key has expired.',
+				keyId: verified.keyId
+			};
+		}
+		// 'malformed' and 'unknown' are answered identically: a caller learns nothing
+		// about whether a prefix exists. Neither is audited — there is no key to
+		// attribute it to, and an anonymous flood must not be able to grow the table.
+		return { ok: false, status: 401, code: 'invalid_key', message: 'Invalid API key.' };
+	}
+
+	// The money bucket is keyed on the ROOT ancestor, not this key. A key holding
+	// `keys:create` beside `charges:create` could otherwise mint N children — each a
+	// legitimate strict subset of itself — and collect N times the charge allowance,
+	// defeating the one limit protecting card-not-present charges with a feature
+	// this same plan is building.
+	const limiter = opts.money ? limiters.money : limiters.api;
+	const bucket = opts.money ? String(rootKeyId(db, verified.key.id)) : String(verified.key.id);
+	const limit = limiter.hit(bucket, now);
+	if (!limit.allowed) {
+		auditRefusal(verified.key.id, 'rate_limited', 429);
+		return {
+			ok: false,
+			status: 429,
+			code: 'rate_limited',
+			message: 'Rate limit exceeded.',
+			retryAfterSecs: limit.retryAfterSecs,
+			keyId: verified.key.id
+		};
+	}
+
+	if (requiredScope !== NO_SCOPE && !hasScope(verified.key, requiredScope)) {
+		auditRefusal(verified.key.id, 'insufficient_scope', 403);
+		// Names ONLY the scope that was required. Listing what the key does hold
+		// would turn an error message into a capability disclosure.
+		return {
+			ok: false,
+			status: 403,
+			code: 'insufficient_scope',
+			message: `This key does not have the required scope: ${requiredScope}`,
+			keyId: verified.key.id
+		};
+	}
+
+	return { ok: true, key: verified.key };
+}
+
+export interface AuditEntry {
+	keyId: number | null;
+	method: string;
+	path: string;
+	scopeUsed?: string | null;
+	targetTable?: string | null;
+	targetId?: string | number | null;
+	requestId?: string | null;
+	statusCode?: number | null;
+	before?: unknown;
+	after?: unknown;
+}
+
+/** JSON that cannot throw. Auditing must never be the reason a request fails. */
+function safeJson(value: unknown): string | null {
+	if (value === undefined || value === null) return null;
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return JSON.stringify({ unserialisable: true });
+	}
+}
+
+/**
+ * Write one audit row.
+ *
+ * Deliberately swallows its own failures. An audit write that throws would turn a
+ * successful price change into a 500 and, worse, could make the caller retry a
+ * mutation that already landed.
+ */
+export function recordAudit(db: Database.Database, entry: AuditEntry): void {
+	try {
+		db.prepare(
+			`INSERT INTO api_key_audit
+			   (key_id, method, path, scope_used, target_table, target_id, request_id, status_code, before_json, after_json)
+			 VALUES (?,?,?,?,?,?,?,?,?,?)`
+		).run(
+			entry.keyId ?? null,
+			entry.method,
+			entry.path,
+			entry.scopeUsed ?? null,
+			entry.targetTable ?? null,
+			entry.targetId === undefined || entry.targetId === null ? null : String(entry.targetId),
+			entry.requestId ?? null,
+			entry.statusCode ?? null,
+			safeJson(entry.before),
+			safeJson(entry.after)
+		);
+	} catch (err) {
+		// Loud on purpose. The row is gone, so "who changed this price" is now
+		// unanswerable from the table — the log line is the only remaining copy, and
+		// it is serialised so it can be replayed. For MUTATIONS, PR4 onward should
+		// write the audit row inside the same transaction as the change, so either
+		// both land or neither does and there is nothing to swallow.
+		console.error(
+			'api_key_audit write FAILED — entry lost, recoverable only from this line:',
+			safeJson(entry),
+			err
+		);
+	}
+}
+
+export function newRequestId(): string {
+	return randomUUID();
+}
+
+/** `{ ok, data, error }` envelope, per the project's API response convention. */
+export function apiSuccess(data: unknown, requestId: string, status = 200): Response {
+	return new Response(JSON.stringify({ ok: true, data, error: null }), {
+		status,
+		headers: {
+			'content-type': 'application/json',
+			'x-request-id': requestId,
+			// Every response here is per-key. RFC 9111's Authorization heuristic keeps
+			// SHARED caches out, but says nothing about private ones, and there is a
+			// CDN in front of this origin with page rules that can change.
+			'cache-control': 'no-store',
+			vary: 'Authorization'
+		}
+	});
+}
+
+/**
+ * Error envelope. Carries a machine-readable `code` and a human message, and
+ * never a SQL fragment, a stack trace or anything else from an exception.
+ */
+export function apiFailure(
+	outcome: Extract<AuthOutcome, { ok: false }>,
+	requestId: string
+): Response {
+	const headers: Record<string, string> = {
+		'content-type': 'application/json',
+		'x-request-id': requestId,
+		'cache-control': 'no-store',
+		vary: 'Authorization'
+	};
+	if (outcome.status === 429 && outcome.retryAfterSecs) {
+		headers['retry-after'] = String(outcome.retryAfterSecs);
+	}
+	if (outcome.status === 401) {
+		headers['www-authenticate'] = 'Bearer realm="odd-fellow-api"';
+	}
+	return new Response(
+		JSON.stringify({
+			ok: false,
+			data: null,
+			error: { code: outcome.code, message: outcome.message }
+		}),
+		{ status: outcome.status, headers }
+	);
+}
