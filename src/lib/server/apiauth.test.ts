@@ -16,6 +16,11 @@ import {
 	apiSuccess,
 	apiFailure,
 	newRequestId,
+	isUnguardedApiV1Response,
+	unguardedApiV1Refusal,
+	pruneAuditLog,
+	apiError,
+	AUDIT_RETENTION_DAYS,
 	type ApiLimiters
 } from './apiauth';
 
@@ -460,5 +465,172 @@ describe('caching', () => {
 		);
 		expect(bad.headers.get('cache-control')).toBe('no-store');
 		expect(bad.headers.get('vary')).toBe('Authorization');
+	});
+});
+
+describe('structural guard — a route that forgets authorize() must not serve', () => {
+	const res = (status: number, headers: Record<string, string> = {}) =>
+		new Response(null, { status, headers });
+
+	it('flags an /api/v1 response that never went through the envelope', () => {
+		// The gap this closes: route files are outside the vitest collection and
+		// nothing in the type system requires a handler to call authorize(). A PR3
+		// route that simply forgets it would be UNAUTHENTICATED and no gate notices.
+		expect(isUnguardedApiV1Response('/api/v1/products', res(200))).toBe(true);
+		expect(isUnguardedApiV1Response('/api/v1/orders/12', res(200))).toBe(true);
+	});
+
+	it('passes a response that carries the envelope request id', () => {
+		expect(isUnguardedApiV1Response('/api/v1/products', res(200, { 'x-request-id': 'abc' }))).toBe(
+			false
+		);
+		expect(isUnguardedApiV1Response('/api/v1/products', res(401, { 'x-request-id': 'abc' }))).toBe(
+			false
+		);
+	});
+
+	it('ignores routes outside /api/v1', () => {
+		for (const p of ['/', '/shop', '/api/products', '/api/admin/orders', '/api/v1x/products'])
+			expect(isUnguardedApiV1Response(p, res(200))).toBe(false);
+	});
+
+	it('does not flag a router 404 or 405, which never reached a handler', () => {
+		// Those are "no such endpoint", not "an endpoint served without auth".
+		expect(isUnguardedApiV1Response('/api/v1/nope', res(404))).toBe(false);
+		expect(isUnguardedApiV1Response('/api/v1/products', res(405))).toBe(false);
+	});
+
+	it('flags a 500 as well — a handler that threw before authorizing still leaks shape', () => {
+		expect(isUnguardedApiV1Response('/api/v1/products', res(500))).toBe(true);
+	});
+
+	it('produces a refusal that says nothing about the resource', () => {
+		const refusal = unguardedApiV1Refusal('req-9');
+		expect(refusal.status).toBe(500);
+		expect(refusal.headers.get('x-request-id')).toBe('req-9');
+		expect(refusal.headers.get('cache-control')).toBe('no-store');
+	});
+
+	it('the refusal body is the standard envelope', async () => {
+		const body = await unguardedApiV1Refusal('req-9').json();
+		expect(body).toEqual({
+			ok: false,
+			data: null,
+			error: {
+				code: 'guard_missing',
+				message: 'This endpoint is misconfigured and was not served.'
+			}
+		});
+	});
+});
+
+describe('audit retention', () => {
+	/**
+	 * Seeds through recordAudit so the row carries the format PRODUCTION writes —
+	 * `CURRENT_TIMESTAMP`, i.e. `YYYY-MM-DD HH:MM:SS` with a SPACE — then back-dates
+	 * it in that same format. The previous tests inserted ISO strings with a `T`,
+	 * a shape nothing in production produces, so they passed while the prune was
+	 * deleting rows up to a day inside the window.
+	 */
+	const seedAudit = (keyId: number, path: string, backdateTo?: string) => {
+		recordAudit(db, { keyId, method: 'GET', path, statusCode: 200 });
+		if (backdateTo) {
+			db.prepare('UPDATE api_key_audit SET ts = ? WHERE path = ?').run(backdateTo, path);
+		}
+	};
+
+	it('uses the timestamp format the database actually stores', () => {
+		const { id } = mint(['products:read']);
+		recordAudit(db, { keyId: id, method: 'GET', path: '/fmt', statusCode: 200 });
+		const row = db.prepare("SELECT ts FROM api_key_audit WHERE path = '/fmt'").get() as {
+			ts: string;
+		};
+		// Space at position 10, not 'T'. This is the assumption the prune depends on.
+		expect(row.ts).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+	});
+
+	it('does NOT delete a row that is inside the window on the cutoff day', () => {
+		// The exact regression: ' ' (0x20) < 'T' (0x54), so under a plain string
+		// comparison every row from the cutoff DAY sorted below an ISO cutoff
+		// whatever its time, and rows half a day inside the window were deleted.
+		const { id } = mint(['products:read']);
+		const now = new Date('2026-12-16T00:00:00.000Z');
+		const cutoffDay = new Date(now.getTime() - AUDIT_RETENTION_DAYS * 86_400_000);
+		const insideByHours = new Date(cutoffDay.getTime() + 12 * 3600_000)
+			.toISOString()
+			.slice(0, 19)
+			.replace('T', ' ');
+
+		seedAudit(id, '/inside', insideByHours);
+		expect(pruneAuditLog(db, AUDIT_RETENTION_DAYS, now)).toBe(0);
+		expect((db.prepare('SELECT COUNT(*) AS c FROM api_key_audit').get() as { c: number }).c).toBe(
+			1
+		);
+	});
+
+	it('deletes rows genuinely past the window and keeps the rest', () => {
+		const { id } = mint(['products:read']);
+		seedAudit(id, '/old', '2026-01-01 00:00:00');
+		seedAudit(id, '/recent', '2026-12-14 00:00:00');
+
+		const removed = pruneAuditLog(db, AUDIT_RETENTION_DAYS, new Date('2026-12-16T00:00:00.000Z'));
+		expect(removed).toBe(1);
+		const left = db.prepare('SELECT path FROM api_key_audit').all() as { path: string }[];
+		expect(left.map((r) => r.path)).toEqual(['/recent']);
+	});
+
+	it('also handles an ISO-shaped row, in case one was ever written that way', () => {
+		const { id } = mint(['products:read']);
+		seedAudit(id, '/iso', '2026-01-01T00:00:00.000Z');
+		expect(pruneAuditLog(db, AUDIT_RETENTION_DAYS, new Date('2026-12-16T00:00:00.000Z'))).toBe(1);
+	});
+
+	it('is driven by the window it is given, not a hardcoded one', () => {
+		const { id } = mint(['products:read']);
+		seedAudit(id, '/x', '2026-12-10 00:00:00');
+		expect(pruneAuditLog(db, 1, new Date('2026-12-16T00:00:00.000Z'))).toBe(1);
+	});
+
+	it('removes a backlog larger than one batch', () => {
+		// Batched to avoid holding the shared write lock; the loop must still finish
+		// the job rather than stopping after the first 500.
+		const { id } = mint(['products:read']);
+		const insert = db.prepare(
+			'INSERT INTO api_key_audit (key_id, ts, method, path, status_code) VALUES (?,?,?,?,?)'
+		);
+		for (let i = 0; i < 1200; i++) insert.run(id, '2026-01-01 00:00:00', 'GET', `/b${i}`, 200);
+		expect(pruneAuditLog(db, AUDIT_RETENTION_DAYS, new Date('2026-12-16T00:00:00.000Z'))).toBe(
+			1200
+		);
+		expect((db.prepare('SELECT COUNT(*) AS c FROM api_key_audit').get() as { c: number }).c).toBe(
+			0
+		);
+	});
+});
+
+describe('apiError — the general envelope', () => {
+	it('carries status, code, message and the standard headers', async () => {
+		const res = apiError(404, 'unknown_resource', 'No such resource.', 'req-404');
+		expect(res.status).toBe(404);
+		expect(res.headers.get('x-request-id')).toBe('req-404');
+		expect(res.headers.get('cache-control')).toBe('no-store');
+		expect(res.headers.get('vary')).toBe('Authorization');
+		expect(await res.json()).toEqual({
+			ok: false,
+			data: null,
+			error: { code: 'unknown_resource', message: 'No such resource.' }
+		});
+	});
+
+	it('always sets x-request-id, which is what the structural guard looks for', () => {
+		// An error response without it would be refused by the hook as unguarded.
+		const res = apiError(422, 'bad_input', 'nope', 'req-1');
+		expect(isUnguardedApiV1Response('/api/v1/products', res)).toBe(false);
+	});
+
+	it('merges extra headers without losing the defaults', () => {
+		const res = apiError(429, 'rate_limited', 'slow', 'req-2', { 'retry-after': '30' });
+		expect(res.headers.get('retry-after')).toBe('30');
+		expect(res.headers.get('cache-control')).toBe('no-store');
 	});
 });

@@ -1,4 +1,5 @@
 import type { Handle } from '@sveltejs/kit';
+import { isUnguardedApiV1Response, unguardedApiV1Refusal, newRequestId } from '$lib/server/apiauth';
 
 // Rate limiting for public endpoints
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
@@ -44,18 +45,25 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const ip = event.getClientAddress();
 		const { allowed, retryAfter } = checkRateLimit(ip, path);
 		if (!allowed) {
-			return new Response(JSON.stringify({ message: `Too many requests. Try again in ${retryAfter} seconds.` }), {
-				status: 429,
-				headers: {
-					'Content-Type': 'application/json',
-					'Retry-After': String(retryAfter)
+			return new Response(
+				JSON.stringify({ message: `Too many requests. Try again in ${retryAfter} seconds.` }),
+				{
+					status: 429,
+					headers: {
+						'Content-Type': 'application/json',
+						'Retry-After': String(retryAfter)
+					}
 				}
-			});
+			);
 		}
 	}
 
 	// CSRF protection: reject non-GET/HEAD/OPTIONS requests from different origins
-	if (event.request.method !== 'GET' && event.request.method !== 'HEAD' && event.request.method !== 'OPTIONS') {
+	if (
+		event.request.method !== 'GET' &&
+		event.request.method !== 'HEAD' &&
+		event.request.method !== 'OPTIONS'
+	) {
 		const origin = event.request.headers.get('origin');
 		const host = event.request.headers.get('host');
 		// Allow requests with no origin (same-origin, curl, webhooks) or matching origin
@@ -70,7 +78,24 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 	}
 
-	const response = await resolve(event);
+	let response = await resolve(event);
+
+	// Backstop for the Operator API: refuse to serve an /api/v1 response that did
+	// not come from the `apiSuccess`/`apiFailure` envelope, because that means the
+	// handler never went through `authorize`. Route files are outside the test
+	// collection and nothing else makes the guard mandatory, so a new endpoint that
+	// forgets it would otherwise be unauthenticated with every gate green.
+	if (isUnguardedApiV1Response(event.url.pathname, response)) {
+		console.error(
+			`UNGUARDED /api/v1 RESPONSE from ${event.request.method} ${event.url.pathname} ` +
+				`(status ${response.status}) — refusing to serve. The handler did not use the API envelope, ` +
+				`which means it did not call authorize().`
+		);
+		// Replaced rather than returned, so the refusal still picks up the security
+		// headers below — it was the one response path in this file that silently
+		// opted out of them.
+		response = unguardedApiV1Refusal(newRequestId());
+	}
 
 	// Security headers
 	response.headers.set('X-Frame-Options', 'DENY');

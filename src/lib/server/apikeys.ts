@@ -251,6 +251,16 @@ export function mintKey(
 			}
 		}
 
+		// Refuse a chain deeper than the walk can resolve. Allowing one would make
+		// rootKeyId return a non-root ancestor, splitting the money bucket.
+		// `>=`, not `>`: the walk runs at most MAX_DELEGATION_DEPTH iterations, so the
+		// deepest chain it can fully resolve to a null parent is MAX - 1. Permitting
+		// exactly MAX would leave the deepest key resolving to a non-root again.
+		const parentDepth = delegationDepth(db, parentKey.id);
+		if (parentDepth + 1 >= MAX_DELEGATION_DEPTH) {
+			throw new Error(`delegation chain would exceed the maximum depth of ${MAX_DELEGATION_DEPTH}`);
+		}
+
 		assertSubset(parentKey.scopes, scopes);
 	}
 
@@ -438,6 +448,14 @@ export function mintDelegatedKey(
 }
 
 /**
+ * Hard ceiling on how far a delegation chain is walked.
+ *
+ * Generous — a real chain is two or three deep — and exists so corrupt data can
+ * never cost more than a bounded number of cheap indexed lookups.
+ */
+export const MAX_DELEGATION_DEPTH = 64;
+
+/**
  * The oldest ancestor of a key, or the key itself if it has no parent.
  *
  * Needed because a per-key money budget is multiplied by delegation: a key
@@ -446,21 +464,72 @@ export function mintDelegatedKey(
  * Keying the money bucket on the root closes that, so a delegation tree shares
  * one budget however deep it goes.
  *
- * `UNION` (not `UNION ALL`) terminates on a cycle.
+ * ⚠️ THIS WAS A RECURSIVE CTE AND IT HUNG FOREVER ON A PARENT CYCLE.
+ *
+ * The original carried a comment claiming "UNION (not UNION ALL) terminates on a
+ * cycle". That is true of `revokeKey`, whose CTE projects ONLY `id`, so revisiting
+ * a row is a duplicate and is dropped. It was false here, because this one also
+ * projected `depth` — which increments every iteration, making each revisit of the
+ * same id a DISTINCT row that `UNION` has no reason to discard. The recursion ran
+ * without bound.
+ *
+ * That mattered well beyond a hung test: `authorize` calls this on EVERY
+ * money-scoped request to find the rate-limit bucket, so a cycle in
+ * `parent_key_id` would wedge a request thread indefinitely. A cycle is corrupt
+ * data rather than something a caller can create, but "cannot normally happen" is
+ * not a termination argument.
+ *
+ * Now an explicit walk with a visited set: provably terminating, bounded, and the
+ * cycle case is a branch a test can actually reach. The queries are indexed
+ * single-row lookups and a real chain is two or three deep.
  */
+/**
+ * How many hops from this key up to its root. 0 for a key with no parent.
+ *
+ * Exists so `mintKey` can REFUSE a chain deeper than `MAX_DELEGATION_DEPTH`, which
+ * is what makes `rootKeyId`'s ceiling unreachable in practice. Without that
+ * refusal the ceiling itself became an escape hatch: a 65-deep chain made
+ * `rootKeyId` return a NON-root ancestor, so two such chains under two different
+ * first-generation children produced two distinct money buckets and twice the
+ * charge allowance — the exact multiplication keying on the root exists to stop.
+ */
+export function delegationDepth(db: Database.Database, id: number): number {
+	const seen = new Set<number>();
+	let current = id;
+	let depth = 0;
+	while (depth <= MAX_DELEGATION_DEPTH) {
+		if (seen.has(current)) return depth;
+		seen.add(current);
+		const row = db.prepare('SELECT parent_key_id FROM api_keys WHERE id = ?').get(current) as
+			| { parent_key_id: number | null }
+			| undefined;
+		if (!row || row.parent_key_id === null || row.parent_key_id === undefined) return depth;
+		current = Number(row.parent_key_id);
+		depth++;
+	}
+	return depth;
+}
+
 export function rootKeyId(db: Database.Database, id: number): number {
-	const row = db
-		.prepare(
-			`WITH RECURSIVE chain(id, parent_key_id, depth) AS (
-			   SELECT id, parent_key_id, 0 FROM api_keys WHERE id = ?
-			   UNION
-			   SELECT k.id, k.parent_key_id, c.depth + 1
-			     FROM api_keys k JOIN chain c ON k.id = c.parent_key_id
-			 )
-			 SELECT id FROM chain ORDER BY depth DESC LIMIT 1`
-		)
-		.get(id) as { id: number } | undefined;
-	return row ? Number(row.id) : id;
+	const seen = new Set<number>();
+	let current = id;
+
+	for (let step = 0; step < MAX_DELEGATION_DEPTH; step++) {
+		if (seen.has(current)) return current; // cycle: stop here rather than spin
+		seen.add(current);
+
+		const row = db.prepare('SELECT parent_key_id FROM api_keys WHERE id = ?').get(current) as
+			| { parent_key_id: number | null }
+			| undefined;
+		// No such key, or no parent: this is the root.
+		if (!row || row.parent_key_id === null || row.parent_key_id === undefined) return current;
+
+		current = Number(row.parent_key_id);
+	}
+
+	// Chain longer than the ceiling. Returning the deepest ancestor reached is
+	// correct enough for a rate-limit bucket and is bounded by construction.
+	return current;
 }
 
 /** All keys, for the management endpoint. Never includes the hash. */

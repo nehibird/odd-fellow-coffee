@@ -421,6 +421,7 @@ CREATE INDEX IF NOT EXISTS idx_res_session ON reservations(stripe_session_id);
 CREATE INDEX IF NOT EXISTS idx_slots_type_day ON time_slots(slot_type, day_of_week, active);
 CREATE INDEX IF NOT EXISTS idx_api_keys_parent ON api_keys(parent_key_id);
 CREATE INDEX IF NOT EXISTS idx_api_key_audit_key_ts ON api_key_audit(key_id, ts);
+CREATE INDEX IF NOT EXISTS idx_api_key_audit_ts ON api_key_audit(ts);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);`;
 
 /**

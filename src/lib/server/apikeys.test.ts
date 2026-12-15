@@ -15,6 +15,9 @@ import {
 	verifyKey,
 	hasScope,
 	revokeKey,
+	rootKeyId,
+	delegationDepth,
+	MAX_DELEGATION_DEPTH,
 	listKeys
 } from './apikeys';
 
@@ -545,24 +548,21 @@ describe('delegation cannot escalate scope, lifetime or attribution', () => {
 });
 
 describe('cascade revoke is a single statement', () => {
-	it('revokes a chain far deeper than the SQLite variable limit would allow', () => {
-		// As a SELECT-then-UPDATE with one placeholder per id, a long chain threw
+	it('revokes a tree far wider than the SQLite variable limit would allow', () => {
+		// As a SELECT-then-UPDATE with one placeholder per id, a large tree threw
 		// "too many SQL variables" having revoked NOTHING — a revoke that failed open.
-		let parentId = mintKey(db, { name: 'root', scopes: ['products:read'] }).id;
+		// WIDTH is what produced the placeholder count; depth is now capped at mint,
+		// so a 1,200-deep chain can no longer be built and the test uses 1,200
+		// siblings under one root instead, which is both legal and the real shape.
+		const root = mintKey(db, { name: 'root', scopes: ['products:read'] });
 		const total = 1200;
 		for (let i = 0; i < total; i++) {
-			parentId = mintKey(db, {
-				name: `k${i}`,
-				scopes: ['products:read'],
-				parentKeyId: parentId
-			}).id;
+			mintKey(db, { name: `k${i}`, scopes: ['products:read'], parentKeyId: root.id });
 		}
-		expect(revokeKey(db, 1)).toBe(total + 1);
+		expect(revokeKey(db, root.id)).toBe(total + 1);
 		const active = db
 			.prepare("SELECT COUNT(*) AS c FROM api_keys WHERE status = 'active'")
-			.get() as {
-			c: number;
-		};
+			.get() as { c: number };
 		expect(active.c).toBe(0);
 	});
 
@@ -609,5 +609,94 @@ describe('last_used_at writes are coalesced', () => {
 			last_used_at: string;
 		};
 		expect(row.last_used_at).toBe(now.toISOString());
+	});
+});
+
+describe('rootKeyId', () => {
+	it('returns the key itself when it has no parent', () => {
+		const root = mintKey(db, { name: 'root', scopes: ALL });
+		expect(rootKeyId(db, root.id)).toBe(root.id);
+	});
+
+	it('walks a chain to its oldest ancestor', () => {
+		const root = mintKey(db, { name: 'root', scopes: ALL });
+		const child = mintKey(db, { name: 'c', scopes: ['products:read'], parentKeyId: root.id });
+		const grandchild = mintKey(db, { name: 'g', scopes: ['products:read'], parentKeyId: child.id });
+		expect(rootKeyId(db, grandchild.id)).toBe(root.id);
+		expect(rootKeyId(db, child.id)).toBe(root.id);
+	});
+
+	it('returns the id unchanged for a key that does not exist', () => {
+		// The money bucket must still get a usable key rather than undefined.
+		expect(rootKeyId(db, 999999)).toBe(999999);
+	});
+
+	it('terminates on a parent cycle', () => {
+		const a = mintKey(db, { name: 'a', scopes: ['products:read'] });
+		const b = mintKey(db, { name: 'b', scopes: ['products:read'], parentKeyId: a.id });
+		db.prepare('UPDATE api_keys SET parent_key_id = ? WHERE id = ?').run(b.id, a.id);
+		expect([a.id, b.id]).toContain(rootKeyId(db, b.id));
+	});
+});
+
+describe('rootKeyId terminates — the hang this replaces', () => {
+	it('does not spin on a two-key cycle', () => {
+		// As a recursive CTE projecting `depth`, this hung FOREVER: every revisit of
+		// the same id was a distinct row, so UNION never discarded it. It wedged a
+		// vitest run for ten minutes with no output, and `authorize` calls this on
+		// every money-scoped request.
+		const a = mintKey(db, { name: 'a', scopes: ['products:read'] });
+		const b = mintKey(db, { name: 'b', scopes: ['products:read'], parentKeyId: a.id });
+		db.prepare('UPDATE api_keys SET parent_key_id = ? WHERE id = ?').run(b.id, a.id);
+		expect([a.id, b.id]).toContain(rootKeyId(db, b.id));
+	});
+
+	it('does not spin on a self-referencing key', () => {
+		const a = mintKey(db, { name: 'a', scopes: ['products:read'] });
+		db.prepare('UPDATE api_keys SET parent_key_id = ? WHERE id = ?').run(a.id, a.id);
+		expect(rootKeyId(db, a.id)).toBe(a.id);
+	});
+
+	it('does not spin on a longer cycle', () => {
+		const a = mintKey(db, { name: 'a', scopes: ['products:read'] });
+		const b = mintKey(db, { name: 'b', scopes: ['products:read'], parentKeyId: a.id });
+		const c = mintKey(db, { name: 'c', scopes: ['products:read'], parentKeyId: b.id });
+		db.prepare('UPDATE api_keys SET parent_key_id = ? WHERE id = ?').run(c.id, a.id);
+		expect([a.id, b.id, c.id]).toContain(rootKeyId(db, c.id));
+	});
+
+	it('REFUSES to mint deeper than the ceiling, so the walk never meets it', () => {
+		// The ceiling used to be an escape hatch: a 65-deep chain made rootKeyId
+		// return a NON-root ancestor, so two such chains under two different
+		// first-generation children produced two money buckets and twice the charge
+		// allowance — the exact multiplication keying on the root exists to stop.
+		let parentId = mintKey(db, { name: 'root', scopes: ['products:read'] }).id;
+		const rootId = parentId;
+		// Deepest permitted chain is MAX - 1 hops, which the walk can fully resolve.
+		for (let i = 0; i < MAX_DELEGATION_DEPTH - 1; i++) {
+			parentId = mintKey(db, {
+				name: `deep${i}`,
+				scopes: ['products:read'],
+				parentKeyId: parentId
+			}).id;
+		}
+		expect(delegationDepth(db, parentId)).toBe(MAX_DELEGATION_DEPTH - 1);
+		// At the ceiling the whole chain still resolves to the TRUE root — which is
+		// the property that keeps the money bucket single.
+		expect(rootKeyId(db, parentId)).toBe(rootId);
+
+		// One deeper is refused.
+		expect(() =>
+			mintKey(db, { name: 'too-deep', scopes: ['products:read'], parentKeyId: parentId })
+		).toThrow(/maximum depth/);
+	});
+
+	it('reports delegation depth', () => {
+		const root = mintKey(db, { name: 'root', scopes: ALL });
+		const child = mintKey(db, { name: 'c', scopes: ['products:read'], parentKeyId: root.id });
+		const grandchild = mintKey(db, { name: 'g', scopes: ['products:read'], parentKeyId: child.id });
+		expect(delegationDepth(db, root.id)).toBe(0);
+		expect(delegationDepth(db, child.id)).toBe(1);
+		expect(delegationDepth(db, grandchild.id)).toBe(2);
 	});
 });

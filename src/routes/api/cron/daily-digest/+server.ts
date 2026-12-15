@@ -3,6 +3,7 @@ import { getDb, getSetting } from '$lib/server/db';
 import { sendOwnerDailyDigest, sendDeliveryDayReminder } from '$lib/server/email';
 import { env } from '$env/dynamic/private';
 import { isAuthenticated } from '$lib/server/auth';
+import { pruneAuditLog } from '$lib/server/apiauth';
 import { todayInChicago, isBeforeTodayChicago, formatDigestDate } from '$lib/server/dates';
 
 /**
@@ -27,6 +28,17 @@ export async function POST({ url, cookies }) {
 
 	const db = getDb();
 	const now = new Date();
+
+	// Piggyback the audit-log retention sweep on the only guaranteed-daily job.
+	// Wrapped so a pruning failure can never take down the delivery digest, which
+	// is the thing Deborah actually depends on. If the Operator API grows its own
+	// scheduled work, this belongs there instead.
+	try {
+		const pruned = pruneAuditLog(db, undefined, now);
+		if (pruned > 0) console.log(`api_key_audit: pruned ${pruned} rows past the retention window`);
+	} catch (e) {
+		console.error('api_key_audit prune failed (digest continues):', e);
+	}
 	// Chicago, not UTC. The container clock is UTC, so between 6pm and midnight CT
 	// `new Date().toISOString()` is already tomorrow — the digest would skip a day
 	// of deliveries and then report them as overdue.
