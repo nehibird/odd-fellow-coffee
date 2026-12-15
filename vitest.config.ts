@@ -21,7 +21,11 @@ export default defineConfig({
 		poolOptions: { forks: { singleFork: true } },
 		coverage: {
 			provider: 'v8',
-			include: ['src/lib/server/reservations.ts'],
+			include: [
+				'src/lib/server/reservations.ts',
+				'src/lib/server/dates.ts',
+				'src/lib/server/stripeEvents.ts'
+			],
 			reporter: ['text', 'json-summary'],
 			// 100% on statements/functions/lines. Branches sit in the high 80s: the
 			// remainder are defensive `??` fallbacks and an unreachable regex guard

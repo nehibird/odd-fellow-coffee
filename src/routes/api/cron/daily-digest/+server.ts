@@ -3,6 +3,7 @@ import { getDb, getSetting } from '$lib/server/db';
 import { sendOwnerDailyDigest, sendDeliveryDayReminder } from '$lib/server/email';
 import { env } from '$env/dynamic/private';
 import { isAuthenticated } from '$lib/server/auth';
+import { todayInChicago, isBeforeTodayChicago, formatDigestDate } from '$lib/server/dates';
 
 /**
  * Daily delivery digest endpoint.
@@ -25,19 +26,27 @@ export async function POST({ url, cookies }) {
 	}
 
 	const db = getDb();
-	const today = new Date().toISOString().split('T')[0];
-	const todayFormatted = new Date().toLocaleDateString('en-US', {
-		weekday: 'long',
-		month: 'long',
-		day: 'numeric',
-		year: 'numeric'
-	});
+	const now = new Date();
+	// Chicago, not UTC. The container clock is UTC, so between 6pm and midnight CT
+	// `new Date().toISOString()` is already tomorrow — the digest would skip a day
+	// of deliveries and then report them as overdue.
+	const today = todayInChicago(now);
+	const todayFormatted = formatDigestDate(today);
 
-	// Find all active subscriptions with next_delivery_date = today
+	// Every active subscription due TODAY OR EARLIER.
+	//
+	// This was `= ?`. An exact match means a delivery that slips for any reason is
+	// never mentioned again: subscription 8 came due 2026-12-02, was not fulfilled,
+	// and no reminder was sent for the following 13 days while Stripe kept billing
+	// weekly. An overdue delivery is the single most important thing this email can
+	// say, so it is now `<= ?`, ordered oldest first.
 	const dueSubs = db.prepare(
 		`SELECT s.*, p.name as product_name FROM subscriptions s
 		 LEFT JOIN products p ON p.id = s.product_id
-		 WHERE s.status = 'active' AND s.next_delivery_date = ?`
+		 WHERE s.status = 'active'
+		   AND s.next_delivery_date IS NOT NULL
+		   AND s.next_delivery_date <= ?
+		 ORDER BY s.next_delivery_date ASC`
 	).all(today) as any[];
 
 	if (dueSubs.length === 0) {
@@ -47,8 +56,16 @@ export async function POST({ url, cookies }) {
 	let customerEmailsSent = 0;
 	let ownerEmailSent = false;
 
-	// 1. Send customer delivery-day reminders
-	for (const sub of dueSubs) {
+	// The owner digest wants everything due or overdue. The CUSTOMER reminder must
+	// not: `sendDeliveryDayReminder` says "your delivery is scheduled for today" and
+	// "hand-delivered this evening", which is simply false for an overdue one, and
+	// there is no per-day send guard on subscriptions. Widening the owner query to
+	// `<= today` without this split would have mailed an overdue subscriber that
+	// same untrue promise once a day, every day — 13 times over for subscription 8.
+	const dueToday = dueSubs.filter((sub) => sub.next_delivery_date === today);
+
+	// 1. Send customer delivery-day reminders — only for deliveries due TODAY.
+	for (const sub of dueToday) {
 		try {
 			let parsedAddr = null;
 			if (sub.shipping_address) {
@@ -82,7 +99,9 @@ export async function POST({ url, cookies }) {
 					productName: sub.product_name || 'Coffee Subscription',
 					variant: sub.variant,
 					frequency: sub.frequency,
-					shippingAddress: parsedAddr
+					shippingAddress: parsedAddr,
+					dueDate: sub.next_delivery_date,
+					overdue: isBeforeTodayChicago(sub.next_delivery_date, now)
 				};
 			});
 			await sendOwnerDailyDigest(ownerEmail, deliveries, todayFormatted);
@@ -96,6 +115,8 @@ export async function POST({ url, cookies }) {
 		ok: true,
 		date: today,
 		deliveries: dueSubs.length,
+		dueToday: dueToday.length,
+		overdue: dueSubs.filter((s) => isBeforeTodayChicago(s.next_delivery_date, now)).length,
 		customerEmailsSent,
 		ownerEmailSent
 	});
