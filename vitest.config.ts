@@ -25,16 +25,19 @@ export default defineConfig({
 				'src/lib/server/reservations.ts',
 				'src/lib/server/dates.ts',
 				'src/lib/server/stripeEvents.ts',
-				'src/lib/server/apikeys.ts'
+				'src/lib/server/apikeys.ts',
+				'src/lib/server/apiauth.ts',
+				'src/lib/server/ratelimit.ts'
 			],
 			reporter: ['text', 'json-summary'],
-			// Measured reality across the four gated server modules: 99.7% statements
-			// and lines, 100% functions, 93.9% branches. The branch shortfall is
+			// Measured reality across the gated server modules. The branch shortfall is
 			// entirely defensive fallbacks that cannot be reached without corrupting
 			// the schema or the driver — a `?? '[]'` on a NOT NULL column, an
 			// `instanceof Error` guard against a driver that always throws Errors, and
 			// an unreachable regex guard in the timezone parser. Writing tests to
-			// reach those would be theatre.
+			// reach those would be theatre. Numbers deliberately not quoted here: a
+			// figure in a comment goes stale the moment a module is added, which it
+			// already had once.
 			thresholds: { branches: 90, functions: 100, lines: 97, statements: 97 }
 		}
 	}
