@@ -311,6 +311,72 @@ CREATE TABLE IF NOT EXISTS processed_stripe_events (
   ts DATETIME DEFAULT CURRENT_TIMESTAMP,
   status TEXT NOT NULL DEFAULT 'in_progress',
   completed_at TEXT
+);
+-- ============================ Operator API ============================
+-- Programmatic access for the roaster. Keys live in the DATABASE, not in env, so
+-- one can be issued or revoked without a container rebuild ($env/static/private
+-- inlines at build time, which is why the shared admin password cannot be rotated
+-- without one).
+CREATE TABLE IF NOT EXISTS api_keys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  -- Lookup index. UNIQUE already builds a B-tree on this column, so there is no
+  -- separate CREATE INDEX for it.
+  prefix TEXT NOT NULL UNIQUE,
+  key_hash TEXT NOT NULL,
+  name TEXT NOT NULL,
+  owner_user_id INTEGER,
+  -- Delegation. A child's scopes are a strict subset of its parent's and its
+  -- expiry is clamped to the parent's, both enforced at mint time; revoking a
+  -- parent cascades to every descendant via this column.
+  parent_key_id INTEGER REFERENCES api_keys(id),
+  scopes TEXT NOT NULL,
+  -- CHECK so a status the code does not know about cannot be written at all.
+  -- verifyKey also fails closed on one, but that invariant should not live only
+  -- in application code.
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  last_used_at TEXT,
+  expires_at TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  revoked_at TEXT,
+  -- Never set without parent_key_id: the revoke cascade walks parent_key_id, so a
+  -- key recorded against a creator it is not parented to would survive that
+  -- creator's revocation. mintKey refuses that combination.
+  created_by_key_id INTEGER REFERENCES api_keys(id)
+);
+-- Every mutation made through the API. Required, not optional: once more than one
+-- actor can change prices and move money, "who did this" has to be answerable.
+CREATE TABLE IF NOT EXISTS api_key_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key_id INTEGER REFERENCES api_keys(id),
+  ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+  method TEXT,
+  path TEXT,
+  scope_used TEXT,
+  target_table TEXT,
+  target_id TEXT,
+  request_id TEXT,
+  status_code INTEGER,
+  before_json TEXT,
+  after_json TEXT
+);
+-- Replay protection for money endpoints. A retried charge must return the ORIGINAL
+-- response, not charge a second time.
+--
+-- The primary key is (api_key_id, key), NOT key alone. An Idempotency-Key is chosen
+-- by the caller, so two delegates both sending "order-1" would otherwise collide:
+-- one would be handed back the other's stored response_json — a cross-tenant
+-- disclosure of an order or charge body — or have a legitimate first request
+-- rejected as a replay. Scoped from the start because changing a SQLite primary key
+-- once the table has rows means rebuilding it.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  api_key_id INTEGER NOT NULL REFERENCES api_keys(id),
+  key TEXT NOT NULL,
+  endpoint TEXT,
+  request_hash TEXT,
+  response_json TEXT,
+  status_code INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (api_key_id, key)
 );`;
 
 const SEED = `
@@ -352,7 +418,10 @@ INSERT OR IGNORE INTO site_settings (key, value) VALUES
 const INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_res_date_slot ON reservations(reservation_date, time_slot);
 CREATE INDEX IF NOT EXISTS idx_res_session ON reservations(stripe_session_id);
-CREATE INDEX IF NOT EXISTS idx_slots_type_day ON time_slots(slot_type, day_of_week, active);`;
+CREATE INDEX IF NOT EXISTS idx_slots_type_day ON time_slots(slot_type, day_of_week, active);
+CREATE INDEX IF NOT EXISTS idx_api_keys_parent ON api_keys(parent_key_id);
+CREATE INDEX IF NOT EXISTS idx_api_key_audit_key_ts ON api_key_audit(key_id, ts);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);`;
 
 /**
  * Idempotent drink seed. The SEED block only fires on an empty products table, and

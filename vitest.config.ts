@@ -24,18 +24,18 @@ export default defineConfig({
 			include: [
 				'src/lib/server/reservations.ts',
 				'src/lib/server/dates.ts',
-				'src/lib/server/stripeEvents.ts'
+				'src/lib/server/stripeEvents.ts',
+				'src/lib/server/apikeys.ts'
 			],
 			reporter: ['text', 'json-summary'],
-			// 100% on statements/functions/lines. Branches sit in the high 80s: the
-			// remainder are defensive `??` fallbacks and an unreachable regex guard
-			// in the timezone parser. Writing tests to reach those would be theatre,
-			// so the gate is set where real coverage actually is.
-			// Measured reality, so the gate fails on a regression rather than passing
-			// vacuously. The shortfall from 100 is two deliberate defensive throws:
-			// the Intl-offset parse guard (needs a broken ICU to reach) and, until
-			// covered, nothing else. Branches also carry the `??` param defaults.
-			thresholds: { branches: 85, functions: 100, lines: 97, statements: 97 }
+			// Measured reality across the four gated server modules: 99.7% statements
+			// and lines, 100% functions, 93.9% branches. The branch shortfall is
+			// entirely defensive fallbacks that cannot be reached without corrupting
+			// the schema or the driver — a `?? '[]'` on a NOT NULL column, an
+			// `instanceof Error` guard against a driver that always throws Errors, and
+			// an unreachable regex guard in the timezone parser. Writing tests to
+			// reach those would be theatre.
+			thresholds: { branches: 90, functions: 100, lines: 97, statements: 97 }
 		}
 	}
 });
