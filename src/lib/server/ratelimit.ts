@@ -215,9 +215,21 @@ export function looksLikeProxyAddress(address: string): boolean {
  *     only, and Cloudflare sets this header itself.
  *  2. The LAST `X-Forwarded-For` entry. nginx appends `$remote_addr` with
  *     `$proxy_add_x_forwarded_for`, so the last entry is the one nginx wrote and
- *     is not client-controllable. Coarser (it is the Cloudflare edge, because
- *     this vhost does not include the real-ip snippet) but far better than one
- *     global bucket.
+ *     is not client-controllable. On this host that value is already the REAL
+ *     client: `/etc/nginx/conf.d/cloudflare-realip.conf` sets
+ *     `real_ip_header CF-Connecting-IP` and is included at the http level, so it
+ *     applies to every server block (verified with `nginx -T`, and the access log
+ *     carries client addresses rather than Cloudflare ranges). The fallback is
+ *     therefore equivalent to (1), not coarser.
+ *
+ *     An earlier version of this comment claimed the vhost lacked the real-ip
+ *     snippet and that this value was the Cloudflare edge. That was wrong — it
+ *     came from grepping `snippets/` and `sites-enabled/` and never looking in
+ *     `conf.d/`. Three similarly named snippets exist (`cloudflare-only.conf`,
+ *     `cloudflare-real-ip.conf`, `cloudflare-realip.conf`) and `cloudflare-only`
+ *     sets no real_ip at all, which is what made the include list look like the
+ *     whole story. Nothing in nginx needs changing; the gap was entirely that
+ *     `ADDRESS_HEADER` is unset, so adapter-node read the socket address.
  *  3. The supplied fallback, normally `getClientAddress()`.
  */
 export function clientThrottleKey(headers: Headers, fallback: string): string {

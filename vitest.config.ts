@@ -27,7 +27,8 @@ export default defineConfig({
 				'src/lib/server/stripeEvents.ts',
 				'src/lib/server/apikeys.ts',
 				'src/lib/server/apiauth.ts',
-				'src/lib/server/ratelimit.ts'
+				'src/lib/server/ratelimit.ts',
+				'src/lib/server/resources.ts'
 			],
 			reporter: ['text', 'json-summary'],
 			// Measured reality across the gated server modules. The branch shortfall is

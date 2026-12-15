@@ -307,6 +307,31 @@ export function apiSuccess(data: unknown, requestId: string, status = 200): Resp
 }
 
 /**
+ * Error envelope for any status. Carries a machine-readable `code` and a human
+ * message, and never a SQL fragment, a stack trace or anything else from an
+ * exception. Always sets `x-request-id`, which is also what the structural guard
+ * in `hooks.server.ts` looks for.
+ */
+export function apiError(
+	status: number,
+	code: string,
+	message: string,
+	requestId: string,
+	extraHeaders: Record<string, string> = {}
+): Response {
+	return new Response(JSON.stringify({ ok: false, data: null, error: { code, message } }), {
+		status,
+		headers: {
+			'content-type': 'application/json',
+			'x-request-id': requestId,
+			'cache-control': 'no-store',
+			vary: 'Authorization',
+			...extraHeaders
+		}
+	});
+}
+
+/**
  * Error envelope. Carries a machine-readable `code` and a human message, and
  * never a SQL fragment, a stack trace or anything else from an exception.
  */
@@ -334,4 +359,136 @@ export function apiFailure(
 		}),
 		{ status: outcome.status, headers }
 	);
+}
+
+export const API_V1_PREFIX = '/api/v1';
+
+/**
+ * Statuses the SvelteKit router produces WITHOUT ever entering a handler.
+ * A missing endpoint is "no such thing here", not "something served unguarded".
+ */
+const ROUTER_STATUSES = new Set([404, 405]);
+
+/**
+ * Did an `/api/v1` response bypass the guard?
+ *
+ * WHY A STRUCTURAL CHECK EXISTS AT ALL. Nothing in the type system or the test
+ * setup requires a route handler to call `authorize`. `vitest.config.ts` collects
+ * only `src/lib/server/**`, so route files are untested, and a new endpoint that
+ * simply forgets the call is UNAUTHENTICATED with every gate still green. That is
+ * not a hypothetical: this whole API is a series of PRs each adding routes.
+ *
+ * The signal is `x-request-id`, which `apiSuccess` and `apiFailure` always set and
+ * nothing else does. A response without it did not come from the envelope, so it
+ * did not come from a handler that went through `authorize`.
+ *
+ * This is a backstop, not the primary control — it catches the mistake rather than
+ * preventing it. A route returning a non-envelope body on purpose (a file
+ * download, say) would have to be excluded here deliberately.
+ */
+export function isUnguardedApiV1Response(
+	pathname: string,
+	response: { status: number; headers: Headers }
+): boolean {
+	const inScope = pathname === API_V1_PREFIX || pathname.startsWith(`${API_V1_PREFIX}/`);
+	if (!inScope) return false;
+	if (ROUTER_STATUSES.has(response.status)) return false;
+	return !response.headers.has('x-request-id');
+}
+
+/**
+ * What to serve instead. Fails CLOSED: a misconfigured endpoint returns nothing
+ * about the resource it was supposed to guard, and says only that it is
+ * misconfigured — a caller learns no more than that.
+ */
+export function unguardedApiV1Refusal(requestId: string): Response {
+	return new Response(
+		JSON.stringify({
+			ok: false,
+			data: null,
+			error: {
+				code: 'guard_missing',
+				message: 'This endpoint is misconfigured and was not served.'
+			}
+		}),
+		{
+			status: 500,
+			headers: {
+				'content-type': 'application/json',
+				'x-request-id': requestId,
+				'cache-control': 'no-store',
+				vary: 'Authorization'
+			}
+		}
+	);
+}
+
+/**
+ * How long audit rows are kept.
+ *
+ * Six months: long enough to answer "who changed this price" across a season of
+ * trading and a tax quarter, short enough that an append-only table on a SQLite
+ * file shared with the storefront does not grow without bound. The table had no
+ * retention policy at all when it was introduced, which is a slow leak rather
+ * than a bug — so the window is decided here rather than left to whoever notices
+ * the file size first.
+ */
+export const AUDIT_RETENTION_DAYS = 180;
+
+/**
+ * Delete audit rows older than the retention window. Returns how many went.
+ *
+ * Note this deletes HISTORY, deliberately and on a schedule — it is not the
+ * "never delete production rows" case, which is about live business records.
+ */
+/** Rows removed per statement, so one sweep cannot hold the write lock for long. */
+const AUDIT_PRUNE_BATCH = 500;
+
+/**
+ * Delete audit rows older than the retention window. Returns how many went.
+ *
+ * TWO THINGS WERE WRONG HERE AND BOTH ARE WORTH NAMING.
+ *
+ * 1. FORMAT MISMATCH, which deleted up to a day too much. `api_key_audit.ts` is
+ *    `DATETIME DEFAULT CURRENT_TIMESTAMP` and `recordAudit` never sets it, so real
+ *    rows read `2026-12-15 23:10:34` — a SPACE at position 10. The cutoff was
+ *    `toISOString()`, which has a `T` there. `' ' (0x20) < 'T' (0x54)`, so under a
+ *    plain string comparison every row from the cutoff DAY sorted below the cutoff
+ *    whatever its time, and rows well inside the window were deleted. The tests
+ *    missed it because they inserted ISO-shaped timestamps, a format nothing in
+ *    production writes — a check that could not fail. `datetime()` normalises both
+ *    shapes, and the cutoff is rendered in the column's own format.
+ *
+ * 2. UNBOUNDED DELETE. One statement over a 180-day backlog holds the SQLite write
+ *    lock while `web` and `admin` share the file; past better-sqlite3's 5s
+ *    busy_timeout, concurrent checkout and reservation writes start failing with
+ *    SQLITE_BUSY. Batched so the lock is released between chunks.
+ *
+ * This deletes HISTORY deliberately and on a schedule. It is not the "never delete
+ * production rows" case, which is about live business records.
+ */
+export function pruneAuditLog(
+	db: Database.Database,
+	olderThanDays: number = AUDIT_RETENTION_DAYS,
+	now: Date = new Date()
+): number {
+	const cutoffDate = new Date(now.getTime() - olderThanDays * 86_400_000);
+	// 'YYYY-MM-DD HH:MM:SS' — the shape CURRENT_TIMESTAMP writes.
+	const cutoff = cutoffDate.toISOString().slice(0, 19).replace('T', ' ');
+
+	const statement = db.prepare(
+		`DELETE FROM api_key_audit
+		  WHERE rowid IN (
+		        SELECT rowid FROM api_key_audit WHERE datetime(ts) < datetime(?) LIMIT ?
+		      )`
+	);
+
+	let removed = 0;
+	// Bounded so a pathological table cannot spin here inside a request handler.
+	for (let batch = 0; batch < 1000; batch++) {
+		const changes = statement.run(cutoff, AUDIT_PRUNE_BATCH).changes;
+		removed += changes;
+		if (changes < AUDIT_PRUNE_BATCH) break;
+	}
+	return removed;
 }
