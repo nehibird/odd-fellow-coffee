@@ -846,6 +846,10 @@ interface DeliveryDigestItem {
 	productName: string;
 	variant: string | null;
 	frequency: string;
+	/** The date this delivery was due, `YYYY-MM-DD`. */
+	dueDate?: string | null;
+	/** True when the due date is already past in Chicago — a MISSED delivery. */
+	overdue?: boolean;
 	shippingAddress: {
 		line1: string;
 		line2?: string;
@@ -862,6 +866,8 @@ export async function sendOwnerDailyDigest(
 ) {
 	if (deliveries.length === 0) return;
 
+	const overdueCount = deliveries.filter((d) => d.overdue).length;
+
 	const rows = deliveries
 		.map((d, i) => {
 			const addr = d.shippingAddress
@@ -872,7 +878,11 @@ export async function sendOwnerDailyDigest(
 <tr style="${i % 2 === 1 ? 'background-color:' + BRAND.lightBg + ';' : ''}">
 <td style="padding:10px 12px;border-bottom:1px solid ${BRAND.border};font-size:14px;">
 <strong>${esc(d.shippingName || d.customerEmail)}</strong><br>
-<span style="color:${BRAND.textMuted};font-size:12px;">${esc(d.customerEmail)}</span>
+<span style="color:${BRAND.textMuted};font-size:12px;">${esc(d.customerEmail)}</span>${
+				d.overdue
+					? `<br><span style="color:${BRAND.red};font-size:12px;font-weight:700;">OVERDUE — was due ${esc(d.dueDate ?? 'an earlier date')}</span>`
+					: ''
+			}
 </td>
 <td style="padding:10px 12px;border-bottom:1px solid ${BRAND.border};font-size:14px;">${esc(d.productName)}${variantText}</td>
 <td style="padding:10px 12px;border-bottom:1px solid ${BRAND.border};font-size:13px;color:${BRAND.textMuted};">${esc(addr)}</td>
@@ -884,7 +894,12 @@ export async function sendOwnerDailyDigest(
 <p style="margin:0 0 4px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:${BRAND.textMuted};">Daily Delivery Digest</p>
 <h1 style="margin:0 0 8px;font-size:28px;color:${BRAND.dark};">Today's Deliveries</h1>
 <p style="margin:0 0 4px;font-size:15px;color:${BRAND.textMuted};">${esc(dateStr)}</p>
-<p style="margin:0 0 24px;font-size:18px;font-weight:700;color:${BRAND.dark};">${deliveries.length} delivery${deliveries.length === 1 ? '' : 'ies'} to fulfill</p>
+<p style="margin:0 0 4px;font-size:18px;font-weight:700;color:${BRAND.dark};">${deliveries.length} ${deliveries.length === 1 ? 'delivery' : 'deliveries'} to fulfill</p>
+${
+	overdueCount > 0
+		? `<p style="margin:0 0 24px;font-size:15px;font-weight:700;color:${BRAND.red};">${overdueCount} of these ${overdueCount === 1 ? 'is' : 'are'} OVERDUE and ${overdueCount === 1 ? 'was' : 'were'} missed on an earlier day.</p>`
+		: '<div style="height:20px;"></div>'
+}
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
 <tr style="background-color:${BRAND.dark};">
@@ -906,7 +921,9 @@ ${btn(BRAND.siteUrl + '/admin/subscriptions', 'Open Admin Panel')}
 		from: `"Odd Fellow Coffee" <${FROM_EMAIL}>`,
 		replyTo: REPLY_TO,
 		to: ownerEmail,
-		subject: `${deliveries.length} Delivery${deliveries.length === 1 ? '' : 'ies'} Today — ${dateStr}`,
+		subject:
+			`${deliveries.length} ${deliveries.length === 1 ? 'Delivery' : 'Deliveries'} Today — ${dateStr}` +
+			(overdueCount > 0 ? ` (${overdueCount} OVERDUE)` : ''),
 		html
 	});
 }

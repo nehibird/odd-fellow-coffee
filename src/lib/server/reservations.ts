@@ -57,7 +57,9 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
  * of the month misses the first case, because the day still matches. All three
  * components have to round-trip.
  */
-function parseCalendarDate(dateStr: string): { y: number; m: number; d: number; utc: Date } | null {
+export function parseCalendarDate(
+	dateStr: string
+): { y: number; m: number; d: number; utc: Date } | null {
 	if (!DATE_RE.test(dateStr)) return null;
 	const [y, m, d] = dateStr.split('-').map(Number);
 	const utc = new Date(Date.UTC(y, m - 1, d));

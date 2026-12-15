@@ -85,6 +85,10 @@ export function applySchema(db: Database.Database) {
 		'ALTER TABLE products ADD COLUMN stock_quantity INTEGER DEFAULT NULL',
 		'ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT',
 		'ALTER TABLE orders ADD COLUMN tracking_number TEXT',
+		// Event claim lifecycle. Additive so a database created by an earlier build
+		// of this same branch still gains the columns.
+		"ALTER TABLE processed_stripe_events ADD COLUMN status TEXT NOT NULL DEFAULT 'in_progress'",
+		'ALTER TABLE processed_stripe_events ADD COLUMN completed_at TEXT',
 		// --- Drink reservations ---
 		// time_slots gains a type so the morning pickup slots and the afternoon drink
 		// windows can coexist, and a drink capacity that is counted in DRINKS, not in
@@ -298,6 +302,15 @@ CREATE TABLE IF NOT EXISTS drop_items (
 CREATE TABLE IF NOT EXISTS site_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+-- Stripe redelivers an event on any non-2xx and after its own retries. Several
+-- webhook handlers are not naturally idempotent (advancing a delivery date twice
+-- for one payment is a real outcome), so every delivery is claimed by id first.
+CREATE TABLE IF NOT EXISTS processed_stripe_events (
+  event_id TEXT PRIMARY KEY,
+  ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  completed_at TEXT
 );`;
 
 const SEED = `

@@ -2,6 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { isAuthenticated } from '$lib/server/auth';
 import { getDb } from '$lib/server/db';
 import { sendSubscriptionFulfilled } from '$lib/server/email';
+import { deliveryDateFor, nextDeliveryDate, formatDeliveryDate } from '$lib/server/dates';
 
 export function GET({ cookies }) {
 	if (!isAuthenticated(cookies)) throw error(401, 'Unauthorized');
@@ -25,17 +26,12 @@ export async function PATCH({ request, cookies }) {
 
 	if (action === 'fulfill') {
 		const now = new Date();
-		// Calculate next delivery based on frequency
-		let nextDelivery = new Date(now);
-		if (sub.frequency === 'weekly') {
-			nextDelivery.setDate(nextDelivery.getDate() + 7);
-		} else if (sub.frequency === 'biweekly') {
-			nextDelivery.setDate(nextDelivery.getDate() + 14);
-		} else {
-			nextDelivery.setMonth(nextDelivery.getMonth() + 1);
-		}
-
-		const nextDeliveryStr = nextDelivery.toISOString().split('T')[0];
+		// A delivery date is a CALENDAR date in Chicago. The previous code took
+		// `new Date()` in the container's UTC clock and sliced the ISO string,
+		// so a 7pm-CT delivery in Tonkawa was recorded as the NEXT day and every
+		// subsequent date walked forward with it. See src/lib/server/dates.ts.
+		const deliveredOn = deliveryDateFor(now);
+		const nextDeliveryStr = nextDeliveryDate(deliveredOn, sub.frequency);
 
 		db.prepare(
 			'UPDATE subscriptions SET last_fulfilled_at = ?, next_delivery_date = ? WHERE id = ?'
@@ -44,7 +40,7 @@ export async function PATCH({ request, cookies }) {
 		// Get product name and send fulfillment email
 		const product = db.prepare('SELECT name FROM products WHERE id = ?').get(sub.product_id) as { name: string } | undefined;
 		const productName = product?.name || 'Subscription Item';
-		const formattedDate = nextDelivery.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+		const formattedDate = formatDeliveryDate(nextDeliveryStr);
 
 		try {
 			await sendSubscriptionFulfilled(sub.customer_email, productName, sub.variant, formattedDate);

@@ -18,6 +18,16 @@ import {
 	releaseCapacity
 } from '$lib/server/reservations';
 import { getSetting } from '$lib/server/db';
+import {
+	subscriptionPeriodEnd,
+	invoiceSubscriptionId,
+	invoicePeriodEnd,
+	claimEvent,
+	completeEvent,
+	releaseEvent,
+	shouldSetNextDelivery
+} from '$lib/server/stripeEvents';
+import { todayInChicago, addCalendarDays, formatDeliveryDate } from '$lib/server/dates';
 
 export async function POST({ request }) {
 	const body = await request.text();
@@ -34,6 +44,33 @@ export async function POST({ request }) {
 
 	const db = getDb();
 
+	// Claim this delivery by event id BEFORE running any handler.
+	//
+	// Stripe redelivers on any non-2xx and after its own retries, and these handlers
+	// are not all idempotent — advancing a delivery date or sending a second
+	// confirmation email for one payment is a real outcome. The claim is an atomic
+	// INSERT OR IGNORE, so two concurrent deliveries cannot both win.
+	if (claimEvent(db, event.id) === 'duplicate') {
+		return json({ received: true, duplicate: true });
+	}
+
+	try {
+		const response = await handleEvent(event, db);
+		// Only a COMPLETED event suppresses a later retry. If the process dies
+		// between the claim and this line, the claim is left 'in_progress' and
+		// becomes reclaimable after STALE_CLAIM_MINUTES, so Stripe's retry still
+		// gets through instead of being answered 200 and dropped.
+		completeEvent(db, event.id);
+		return response;
+	} catch (err) {
+		// Release the claim so Stripe's retry can have another go. Without this one
+		// transient failure would drop a payment event permanently.
+		releaseEvent(db, event.id);
+		throw err;
+	}
+}
+
+async function handleEvent(event: any, db: ReturnType<typeof getDb>) {
 	if (event.type === 'checkout.session.completed') {
 		const session = event.data.object as any;
 
@@ -76,10 +113,11 @@ export async function POST({ request }) {
 					});
 				}
 
-				// First delivery is always ~1 week out (for roasting), regardless of frequency
+				// First delivery is always ~1 week out (for roasting), regardless of frequency.
+				// Computed as a CALENDAR date in Chicago: the container clock is UTC, so a
+				// late-evening signup would otherwise be dated a day forward.
 				const now = new Date();
-				let nextDelivery = new Date(now);
-				nextDelivery.setDate(nextDelivery.getDate() + 7);
+				const nextDeliveryDateStr = addCalendarDays(todayInChicago(now), 7);
 
 				db.prepare(
 					`INSERT INTO subscriptions (stripe_subscription_id, customer_email, product_id, frequency, status, stripe_price_id, current_period_end, variant, price_cents, shipping_name, shipping_address, next_delivery_date)
@@ -91,12 +129,12 @@ export async function POST({ request }) {
 					frequency || null,
 					stripeSub.status,
 					stripeSub.items.data[0]?.price?.id || null,
-					new Date(stripeSub.current_period_end * 1000).toISOString(),
+					subscriptionPeriodEnd(stripeSub),
 					variant,
 					priceCents,
 					shippingName,
 					shippingAddress,
-					nextDelivery.toISOString().split('T')[0]
+					nextDeliveryDateStr
 				);
 
 				// Send subscription confirmation email
@@ -109,11 +147,7 @@ export async function POST({ request }) {
 						const shippingCents = session.metadata?.shipping_cents
 							? Number(session.metadata.shipping_cents)
 							: 0;
-						const nextDeliveryFormatted = nextDelivery.toLocaleDateString('en-US', {
-							weekday: 'long',
-							month: 'long',
-							day: 'numeric'
-						});
+						const nextDeliveryFormatted = formatDeliveryDate(nextDeliveryDateStr);
 						await sendSubscriptionConfirmation(
 							session.customer_email,
 							productDisplayName,
@@ -154,11 +188,7 @@ export async function POST({ request }) {
 								priceCents || 0,
 								shippingName,
 								parsedAddr,
-								nextDelivery.toLocaleDateString('en-US', {
-									weekday: 'long',
-									month: 'long',
-									day: 'numeric'
-								})
+								formatDeliveryDate(nextDeliveryDateStr)
 							);
 						}
 					} catch (e) {
@@ -419,15 +449,66 @@ export async function POST({ request }) {
 
 	if (event.type === 'customer.subscription.updated') {
 		const sub = event.data.object as any;
+		// On API version 2026-01-28.clover the period end lives on the subscription
+		// ITEM. Reading the old top-level field yielded undefined, and
+		// `new Date(undefined * 1000).toISOString()` throws RangeError — a 500 on
+		// every delivery, retried for three days until Stripe disables the endpoint.
+		// This is why the four subscription/invoice events could not just be enabled.
+		const periodEnd = subscriptionPeriodEnd(sub);
+		if (!periodEnd) {
+			console.error(`customer.subscription.updated ${sub.id}: no readable period end`);
+		}
+		// COALESCE so an unreadable payload cannot blank a period end we already hold.
 		db.prepare(
-			`UPDATE subscriptions SET status = ?, current_period_end = ?, cancel_at_period_end = ?
-			 WHERE stripe_subscription_id = ?`
-		).run(
-			sub.status,
-			new Date(sub.current_period_end * 1000).toISOString(),
-			sub.cancel_at_period_end ? 1 : 0,
-			sub.id
-		);
+			`UPDATE subscriptions
+			    SET status = ?,
+			        current_period_end = COALESCE(?, current_period_end),
+			        cancel_at_period_end = ?
+			  WHERE stripe_subscription_id = ?`
+		).run(sub.status, periodEnd, sub.cancel_at_period_end ? 1 : 0, sub.id);
+	}
+
+	// A renewal was paid.
+	//
+	// There was no handler for this at all, which is why every weekly charge after
+	// the first was invisible to the app: `current_period_end` went stale, the owner
+	// digest said nothing, and subscription 8 was charged three times while the site
+	// still showed the delivery date set at signup.
+	if (event.type === 'invoice.payment_succeeded') {
+		const invoice = event.data.object as any;
+		const subId = invoiceSubscriptionId(invoice);
+		if (!subId) {
+			console.error('invoice.payment_succeeded: no subscription id on invoice', invoice?.id);
+		} else {
+			const localSub = db
+				.prepare('SELECT * FROM subscriptions WHERE stripe_subscription_id = ?')
+				.get(subId) as any;
+			if (!localSub) {
+				console.error(`invoice.payment_succeeded: no local subscription for ${subId}`);
+			} else {
+				// Only FILL a missing delivery date; never move one that exists. A future
+				// date means the bag has not been handed over yet — billing does not
+				// deliver coffee, Caleb does — and a past date is a missed delivery that
+				// must stay visible to the overdue digest.
+				const nextDelivery = shouldSetNextDelivery(localSub.next_delivery_date)
+					? addCalendarDays(todayInChicago(new Date()), 7)
+					: localSub.next_delivery_date;
+				// `AND status != 'canceled'` matters because Stripe does not guarantee
+				// event ordering, and release-on-error makes a late retry more likely.
+				// A payment_succeeded redelivered AFTER customer.subscription.deleted
+				// would otherwise flip a cancelled subscription back to active, put it
+				// back in the daily-digest query, and start mailing delivery reminders
+				// to someone who already quit.
+				db.prepare(
+					`UPDATE subscriptions
+					    SET status = 'active',
+					        current_period_end = COALESCE(?, current_period_end),
+					        next_delivery_date = ?
+					  WHERE stripe_subscription_id = ?
+					    AND status != 'canceled'`
+				).run(invoicePeriodEnd(invoice), nextDelivery, subId);
+			}
+		}
 	}
 
 	if (event.type === 'customer.subscription.deleted') {
@@ -459,7 +540,10 @@ export async function POST({ request }) {
 
 	if (event.type === 'invoice.payment_failed') {
 		const invoice = event.data.object as any;
-		const subId = invoice.subscription;
+		// `invoice.subscription` moved under `parent.subscription_details` in clover.
+		// Reading the old path returned undefined, the guard below fell through, and
+		// the dunning email was never sent — a silent failure rather than a loud one.
+		const subId = invoiceSubscriptionId(invoice);
 		if (subId) {
 			db.prepare(
 				"UPDATE subscriptions SET status = 'past_due' WHERE stripe_subscription_id = ?"
