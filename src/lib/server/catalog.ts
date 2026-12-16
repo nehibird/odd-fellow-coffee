@@ -725,6 +725,9 @@ const ERROR_CODES: Readonly<Record<number, string>> = Object.freeze({
 	405: 'method_not_allowed',
 	// A delivery action refused because the subscription is in the wrong state —
 	// canceled, already skipped this cycle, or changed under the request.
+	// The card itself was declined. NOT a 502: there is no outage and retrying
+	// unchanged will fail again, so it must not be reported as transient.
+	402: 'card_declined',
 	409: 'conflict',
 	422: 'unprocessable_entity',
 	500: 'internal_error',
