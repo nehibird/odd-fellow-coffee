@@ -723,7 +723,14 @@ const ERROR_CODES: Readonly<Record<number, string>> = Object.freeze({
 	400: 'invalid_request',
 	404: 'not_found',
 	405: 'method_not_allowed',
-	422: 'unprocessable_entity'
+	// A delivery action refused because the subscription is in the wrong state —
+	// canceled, already skipped this cycle, or changed under the request.
+	409: 'conflict',
+	422: 'unprocessable_entity',
+	500: 'internal_error',
+	// Stripe refused the change. Distinct from 500 because it is retryable and the
+	// fault is not ours; the driver's text is logged, never returned.
+	502: 'billing_unavailable'
 });
 
 /**

@@ -8,7 +8,8 @@ import {
 	formatDeliveryDate,
 	formatDigestDate,
 	nextTwiceWeeklyDate,
-	todayInChicago
+	todayInChicago,
+	nextBillingCycleDate
 } from './dates';
 
 describe('addCalendarDays', () => {
@@ -226,5 +227,39 @@ describe('formatDigestDate', () => {
 
 	it('differs from the customer-facing format only by the year', () => {
 		expect(formatDeliveryDate('2026-12-15')).toBe('Tuesday, December 15');
+	});
+});
+
+describe('nextBillingCycleDate', () => {
+	it('advances twice_weekly by a WEEK, not to the next delivery day', () => {
+		// Stripe bills twice_weekly weekly at double quantity. Skipping one billing
+		// cycle must skip BOTH of that week's deliveries, or the customer gets coffee
+		// inside a cycle they were not charged for.
+		expect(nextBillingCycleDate('2026-12-22', 'twice_weekly')).toBe('2026-12-29');
+		// For contrast, the DELIVERY date moves only to the next Friday.
+		expect(nextDeliveryDate('2026-12-22', 'twice_weekly')).toBe('2026-12-25');
+	});
+
+	it('agrees with nextDeliveryDate for every other frequency', () => {
+		for (const freq of ['weekly', 'biweekly', 'monthly']) {
+			expect(nextBillingCycleDate('2026-12-22', freq)).toBe(nextDeliveryDate('2026-12-22', freq));
+		}
+	});
+
+	it('advances weekly by seven days', () => {
+		expect(nextBillingCycleDate('2026-12-22', 'weekly')).toBe('2026-12-29');
+	});
+
+	it('advances biweekly by fourteen days', () => {
+		expect(nextBillingCycleDate('2026-12-22', 'biweekly')).toBe('2027-01-05');
+	});
+
+	it('advances monthly by a calendar month', () => {
+		expect(nextBillingCycleDate('2026-12-22', 'monthly')).toBe('2027-01-22');
+	});
+
+	it('falls back to monthly for an unknown frequency', () => {
+		expect(nextBillingCycleDate('2026-12-22', 'whenever')).toBe('2027-01-22');
+		expect(nextBillingCycleDate('2026-12-22', null)).toBe('2027-01-22');
 	});
 });

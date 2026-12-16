@@ -758,3 +758,73 @@ back the exact column you read; never improvise a partial object for a live row.
 rows (ids 8 and 10) are what made the restore exact.
 
 NEXT: PR5 — deliveries (fulfil / skip-a-week / reschedule / cancel).
+
+---
+
+## PR5 · deliveries — IMPLEMENTED on `feat/api-v1-deliveries`, gates green, review in flight
+
+`POST /api/v1/subscriptions/<id>/{fulfil,skip,reschedule,cancel}`. All four live in
+`src/lib/server/deliveries.ts` (framework-free, so vitest reaches them) behind one route at
+`[resource]/[id]/[action]/+server.ts`, every one through `withScope`.
+
+**Three rules shaped the module, each written into its header.**
+
+1. **Dates are CALENDAR dates in Chicago**, via `dates.ts`. The VPS is UTC; this project has
+   shipped the ISO-slice bug twice. A boundary test (05:30Z on the 16th is the 15th in Chicago)
+   was written first and a mutation back to `toISOString().slice(0,10)` was confirmed to fail it.
+2. **Stripe is called BEFORE the local write, never inside the transaction.** better-sqlite3
+   transactions are synchronous, so a network call cannot sit in one. Of the two orders this is
+   the only safe one: if the local write fails after Stripe succeeded, billing is paused or
+   cancelled while the schedule still shows the delivery — visible, and in the customer's favour.
+   The other order charges somebody for a cycle the operator was told was skipped. Tested by
+   failing the fake Stripe and asserting nothing local moved.
+3. **Mutation and audit share one transaction**, as in `catalog.ts`. Proven by dropping
+   `api_key_audit` under a live fulfil and asserting the dates did not move.
+
+**`delivered_on`, because deliveries get recorded late.** Dec 7 and Dec 15 were both entered by
+hand after the fact. Without a backfill parameter the next delivery is computed from the day the
+operator TYPED it, quietly pushing the customer's whole schedule forward. Refused if it is in the
+future — a typo there would move a real schedule a month out with no trace of why.
+
+**Skip is the 48 g/day fix.** Stripe `pause_collection: {behavior: 'void'}` with `resumes_at` one
+day past the cycle end, so the invoice for the skipped cycle is voided rather than deferred, and
+the local delivery date advances one cycle. A second skip inside the same cycle is 409: the guard
+stores the `current_period_end` that was skipped (`last_skipped_cycle_end`), which is an exact
+test because that column only moves when the cycle rolls over. Without it a double call would
+void two invoices and advance the schedule twice.
+
+**Cancel defaults to period end, not immediately.** The customer has already paid for the cycle
+they are in; cancelling mid-cycle takes away coffee they bought. `immediate: true` is the
+exception an operator needs for fraud or an outright request, and it also clears
+`next_delivery_date` — a canceled subscription with a future delivery sits in the daily digest
+for ever. A reason is required (≤500 chars), stored in `cancel_reason`, and lands in the audit row.
+
+**Scopes are NOT all `deliveries:write`.** `skip` and `cancel` reach into Stripe and change what
+the customer is charged, so they cost `subs:write`. `fulfil` and `reschedule` cost
+`deliveries:write`. That split is the whole point of scoped keys: Caleb's "muse" can be given the
+power to record and move deliveries with no power over billing. A test pins all four.
+
+**Additive schema:** `subscriptions.last_skipped_at`, `last_skipped_cycle_end`, `canceled_at`
+(`cancel_reason` already existed). Schema change ⇒ BOTH services restart on deploy.
+
+**Also:** `ERROR_CODES` in `catalog.ts` gained 409 `conflict`, 500 and 502 `billing_unavailable` —
+without them a 409 would have been labelled `invalid_request` by the `??` fallback, telling the
+caller to fix their request when the real answer is "the subscription is in the wrong state".
+
+**Every guarded write repeats the values the decision was made from** in its `WHERE`, mirroring
+`api/checkout/+server.ts:24-48`, with `IS` rather than `=` so a NULL guard column compares as a
+value instead of swallowing the row. Zero rows changed is a 409, never a success. Tested by
+mutating the row from inside the fake Stripe call.
+
+**Gates**: 566 tests · check 6 errors / 2 warnings unchanged · build clean · prettier clean on
+every touched file (all four pre-existing ones verified CLEAN on base first) · coverage
+deliveries.ts 100% statements / 100% functions / 98.7% branches, all files 99.75 / 95.53 / 100,
+gate PASSED.
+
+**Mutation-tested, both caught:** Chicago date → UTC slice (boundary test failed), same-cycle skip
+guard removed (double-skip test failed).
+
+NEXT: address the review, then PR, squash-merge, deploy (schema change — BOTH services), verify
+live both ways with a short-lived key, and probe that the ALREADY-SHIPPED `/api/v1/subscriptions`
+read endpoints still resolve — the action route sits under `[resource]` precisely so adding it
+cannot change how they route, and that claim needs proving on the box, not reasoning about.
