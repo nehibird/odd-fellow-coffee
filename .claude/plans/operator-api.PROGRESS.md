@@ -828,3 +828,80 @@ NEXT: address the review, then PR, squash-merge, deploy (schema change — BOTH 
 live both ways with a short-lived key, and probe that the ALREADY-SHIPPED `/api/v1/subscriptions`
 read endpoints still resolve — the action route sits under `[resource]` precisely so adding it
 cannot change how they route, and that claim needs proving on the box, not reasoning about.
+
+---
+
+## PR5 · MERGED `24a3b9b` (PR #24) — DEPLOYED AND VERIFIED LIVE
+
+Deploy 2026-12-16 13:14–13:18 UTC. No concurrent build (checked). Backup
+`/root/ofc-backups/odd-fellow-20261216T131434Z.db` — integrity ok, 14 products / 4 subs /
+47 orders. `rsync -az` src only, no `--delete`. `docker compose up -d --build web`, then
+`docker compose restart admin` (schema change ⇒ both). Columns `last_skipped_at`,
+`last_skipped_cycle_end`, `canceled_at` present. Shop 200, admin 302, oddfellowcoffee.com 200,
+products correct. Logs clean (one bot probing `/wp-content/…`, unrelated).
+
+**Routing regression check, the thing this PR could most easily have broken.** The action route
+sits under `[resource]/[id]/[action]` rather than a static `subscriptions/` directory precisely so
+adding it cannot change how the already-shipped reads resolve. Verified on the box:
+`GET /api/v1/subscriptions` and `/api/v1/subscriptions/8` both still answer **401**, i.e. they
+reach authentication rather than 404.
+
+**VERIFIED LIVE, both ways.** Probed against a DISPOSABLE subscription (id 9) with a NULL
+`stripe_subscription_id`, so no Stripe call was possible; Brenna's subscription 8 was never
+addressed. Two short-lived keys, both REVOKED afterwards, values never recorded.
+
+| probe | result |
+|---|---|
+| reschedule to yesterday | **422** cannot be in the past |
+| reschedule to `next tuesday` | **422** must be YYYY-MM-DD |
+| reschedule to tomorrow | **200** |
+| `delivered_on` tomorrow | **422** cannot be in the future |
+| `delivered_on` `2026-13-45` | **422** |
+| fulfil today, no body at all | **200** — the Content-Length fix proven on a real bodyless POST |
+| fulfil again the same day | **409** `A delivery is already recorded for 2026-12-16.` |
+| skip with no Stripe id | **422**, and no Stripe call made |
+| cancel with no reason / blank reason | **400** both |
+| cancel at period end with no Stripe id | **422**, directs the caller to `immediate` |
+| `deliveries:write`-only key → skip | **403** needs `subs:write` |
+| `deliveries:write`-only key → cancel | **403** needs `subs:write` |
+| `deliveries:write`-only key → fulfil | **409** — past authorization, stopped by the business guard, which is what proves the scope IS held |
+| unknown action `refund` | **404** |
+| `fulfil` on `products` | **404** |
+| action named `constructor` | **404** — the prototype lookup closed |
+| body `"nope"` | **400** invalid_body |
+| anonymous | **401** + `www-authenticate`, nosniff, `x-frame-options: DENY` |
+| revoked key | **401** |
+| cancel immediate | **200** — status canceled, reason stored, `canceled_at` set, delivery date cleared |
+| fulfil a canceled subscription | **409** |
+
+**THE MONEY RATE BUCKET IS PROVEN LIVE**, which the DONE criteria owed: 12 consecutive `skip`
+calls on one key returned 422 ten times then **429, 429** — the tight 10/min money budget, not the
+ordinary 120/min. A `fulfil` on the SAME key immediately afterwards still answered 409, so the two
+buckets are genuinely independent rather than one shared counter.
+
+`api_key_audit` has a row for every call above with the correct `scope_used` per action
+(`deliveries:write` for fulfil/reschedule, `subs:write` for skip/cancel).
+
+**Subscription 8 untouched**: active, 2339, product 12, `16oz - Whole Bean`,
+`last_fulfilled_at` 2026-12-15, next 2026-12-22, `cancel_at_period_end` 0, and the three new
+columns all NULL.
+
+### ⚠️ NOT verified live, and deliberately so
+
+**The ACCEPT paths of `skip` and `cancel-at-period-end` were never exercised against Stripe.**
+Both need a real Stripe subscription, and the only one that exists is Brenna's. Pausing or
+cancelling her billing to test is exactly what the hard stops forbid, so the live probes cover
+every REFUSAL path and the unit tests cover the accept paths against an injected fake client that
+records call order. This is a real gap and it is recorded as a gap: the first genuine skip Caleb
+performs will be the first time `pause_collection` is sent for real. Recommend doing that one
+together, on a subscription created in Stripe TEST mode, before handing him a key with
+`subs:write`.
+
+**Small lesson for the next probe:** the disposable row was given
+`probe-delete-me@example.invalid`, and a successful fulfil fires the confirmation email. Nothing
+failed visibly, but the right shape is `customer_email = NULL` — `fulfilDelivery` skips the
+notifier entirely in that case, which is itself a tested path, and then no mail is attempted at
+all. The probe row is left in place (canceled, no delivery date, excluded from the digest and from
+the self-service read) rather than deleted.
+
+NEXT: PR6 — charges, the money path. `/code-review` AND `/security-scan`, every CRITICAL cleared.
