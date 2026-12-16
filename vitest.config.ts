@@ -28,7 +28,9 @@ export default defineConfig({
 				'src/lib/server/apikeys.ts',
 				'src/lib/server/apiauth.ts',
 				'src/lib/server/ratelimit.ts',
-				'src/lib/server/resources.ts'
+				'src/lib/server/resources.ts',
+				'src/lib/server/validators.ts',
+				'src/lib/server/catalog.ts'
 			],
 			reporter: ['text', 'json-summary'],
 			// Measured reality across the gated server modules. The branch shortfall is

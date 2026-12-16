@@ -1,59 +1,44 @@
 import { json, error } from '@sveltejs/kit';
+import type { NumericRange } from '@sveltejs/kit';
 import { isAuthenticated } from '$lib/server/auth';
 import { DRINK_CATEGORY, getDb } from '$lib/server/db';
+import {
+	ValidationError,
+	validateProduct,
+	assertPriceAtOrAboveFloor
+} from '$lib/server/validators';
 
-// Must list every category actually present in the products table, or editing a
-// product of an unlisted category 400s. 'hotplate' was missing even though the
-// table has hotplate rows; 'drinks' is listed so a drink's category round-trips
-// rather than being rejected or rewritten. Keep in sync with
-// admin/routes/products.js, which is the editor that is actually deployed.
-const VALID_CATEGORIES = new Set(['coffee', 'bakery', 'hotplate', DRINK_CATEGORY]);
-const MAX_NAME_LENGTH = 100;
-const MAX_DESCRIPTION_LENGTH = 500;
+/**
+ * Validation lives in `$lib/server/validators.ts` so this editor, the Express
+ * admin and the /api/v1 operator API all accept and reject exactly the same
+ * products. It is framework-free, so its refusals arrive as ValidationError and
+ * are translated to kit errors here.
+ */
+function validateProductOrThrow(body: Record<string, unknown>, requireId = false) {
+	try {
+		return validateProduct(body, { requireId });
+	} catch (err) {
+		if (err instanceof ValidationError)
+			throw error(err.status as NumericRange<400, 599>, err.message);
+		throw err;
+	}
+}
 
-function validateProduct(body: any, requireId = false): { name: string; category: string; description: string; price_cents: number; variants: string | null; subscribable: number; active: number; image: string | null; id?: number } {
-	if (requireId && (!body.id || typeof body.id !== 'number')) {
-		throw error(400, 'Valid id required');
+/**
+ * The price floor applies to the admin editor too. It is the same money, and a
+ * guard that only the API enforces is a guard with a second door.
+ */
+function assertFloor(db: ReturnType<typeof getDb>, id: number, priceCents: number) {
+	const row = db.prepare('SELECT floor_price_cents AS f FROM products WHERE id = ?').get(id) as
+		| { f: number | null }
+		| undefined;
+	try {
+		assertPriceAtOrAboveFloor(priceCents, row?.f ?? null);
+	} catch (err) {
+		if (err instanceof ValidationError)
+			throw error(err.status as NumericRange<400, 599>, err.message);
+		throw err;
 	}
-	if (!body.name || typeof body.name !== 'string' || body.name.trim().length === 0) {
-		throw error(400, 'Name is required');
-	}
-	if (body.name.length > MAX_NAME_LENGTH) {
-		throw error(400, `Name must be ${MAX_NAME_LENGTH} characters or less`);
-	}
-	if (!body.category || !VALID_CATEGORIES.has(body.category)) {
-		throw error(400, `Category must be one of: ${[...VALID_CATEGORIES].join(', ')}`);
-	}
-	if (body.description && body.description.length > MAX_DESCRIPTION_LENGTH) {
-		throw error(400, `Description must be ${MAX_DESCRIPTION_LENGTH} characters or less`);
-	}
-	if (typeof body.price_cents !== 'number' || body.price_cents < 0 || !Number.isInteger(body.price_cents)) {
-		throw error(400, 'Price must be a non-negative integer (cents)');
-	}
-	if (body.price_cents > 1000000) { // $10,000 max
-		throw error(400, 'Price exceeds maximum allowed');
-	}
-	// Validate variants JSON if provided
-	if (body.variants) {
-		try {
-			const v = typeof body.variants === 'string' ? JSON.parse(body.variants) : body.variants;
-			if (typeof v !== 'object') throw new Error();
-		} catch {
-			throw error(400, 'Variants must be valid JSON');
-		}
-	}
-
-	return {
-		name: body.name.trim(),
-		category: body.category,
-		description: body.description?.trim() || '',
-		price_cents: body.price_cents,
-		variants: body.variants || null,
-		subscribable: body.subscribable ? 1 : 0,
-		active: body.active !== false ? 1 : 0,
-		image: body.image || null,
-		...(requireId && { id: body.id })
-	};
 }
 
 export function GET({ cookies }) {
@@ -69,11 +54,7 @@ export function GET({ cookies }) {
  * it, so moving a product across that line in either direction silently breaks
  * one of the two systems.
  */
-function assertDrinkCategoryUnchanged(
-	db: ReturnType<typeof getDb>,
-	id: number,
-	submitted: string
-) {
+function assertDrinkCategoryUnchanged(db: ReturnType<typeof getDb>, id: number, submitted: string) {
 	const existing = db.prepare('SELECT category FROM products WHERE id = ?').get(id) as
 		| { category: string }
 		| undefined;
@@ -86,7 +67,7 @@ function assertDrinkCategoryUnchanged(
 export async function POST({ request, cookies }) {
 	if (!isAuthenticated(cookies)) throw error(401, 'Unauthorized');
 	const body = await request.json();
-	const validated = validateProduct(body);
+	const validated = validateProductOrThrow(body);
 	if (validated.category === DRINK_CATEGORY) {
 		throw error(
 			400,
@@ -94,24 +75,53 @@ export async function POST({ request, cookies }) {
 		);
 	}
 	const db = getDb();
-	const result = db.prepare(
-		'INSERT INTO products (name, category, description, price_cents, variants, subscribable, image) VALUES (?, ?, ?, ?, ?, ?, ?)'
-	).run(validated.name, validated.category, validated.description, validated.price_cents, validated.variants, validated.subscribable, validated.image);
+	const result = db
+		.prepare(
+			'INSERT INTO products (name, category, description, price_cents, variants, subscribable, image) VALUES (?, ?, ?, ?, ?, ?, ?)'
+		)
+		.run(
+			validated.name,
+			validated.category,
+			validated.description,
+			validated.price_cents,
+			validated.variants,
+			validated.subscribable,
+			validated.image
+		);
 	return json({ id: result.lastInsertRowid });
 }
 
 export async function PUT({ request, cookies }) {
 	if (!isAuthenticated(cookies)) throw error(401, 'Unauthorized');
 	const body = await request.json();
-	const validated = validateProduct(body, true);
+	const validated = validateProductOrThrow(body, true);
 	const db = getDb();
 	assertDrinkCategoryUnchanged(db, validated.id!, validated.category);
-	const stockQuantity = body.stock_quantity !== undefined ? (body.stock_quantity === null ? null : Number(body.stock_quantity)) : undefined;
+	assertFloor(db, validated.id!, validated.price_cents);
+	const stockQuantity =
+		body.stock_quantity !== undefined
+			? body.stock_quantity === null
+				? null
+				: Number(body.stock_quantity)
+			: undefined;
 	db.prepare(
 		'UPDATE products SET name=?, category=?, description=?, price_cents=?, variants=?, subscribable=?, active=?, image=? WHERE id=?'
-	).run(validated.name, validated.category, validated.description, validated.price_cents, validated.variants, validated.subscribable, validated.active, validated.image, validated.id);
+	).run(
+		validated.name,
+		validated.category,
+		validated.description,
+		validated.price_cents,
+		validated.variants,
+		validated.subscribable,
+		validated.active,
+		validated.image,
+		validated.id
+	);
 	if (stockQuantity !== undefined) {
-		db.prepare('UPDATE products SET stock_quantity = ? WHERE id = ?').run(stockQuantity, validated.id);
+		db.prepare('UPDATE products SET stock_quantity = ? WHERE id = ?').run(
+			stockQuantity,
+			validated.id
+		);
 	}
 	return json({ ok: true });
 }

@@ -83,6 +83,8 @@ export function applySchema(db: Database.Database) {
 		'ALTER TABLE subscriptions ADD COLUMN next_delivery_date TEXT',
 		'ALTER TABLE subscriptions ADD COLUMN last_fulfilled_at TEXT',
 		'ALTER TABLE products ADD COLUMN stock_quantity INTEGER DEFAULT NULL',
+		// The least the owner will accept for an item. NULL = unconstrained.
+		'ALTER TABLE products ADD COLUMN floor_price_cents INTEGER DEFAULT NULL',
 		'ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT',
 		'ALTER TABLE orders ADD COLUMN tracking_number TEXT',
 		// Event claim lifecycle. Additive so a database created by an earlier build
@@ -139,6 +141,9 @@ export function applySchema(db: Database.Database) {
 	// `drinks_enabled` is turned on.
 	db.exec(DRINKS_SEED);
 
+	// Price floors. Additive: sets a floor only where none has been set.
+	backfillPriceFloors(db);
+
 	// Update bakery product descriptions with ordering info
 	db.prepare(
 		`UPDATE products SET description = ? WHERE name = 'Sourdough Loaf' AND description = 'Fresh-baked artisan sourdough'`
@@ -160,6 +165,35 @@ export function applySchema(db: Database.Database) {
 	).run(
 		'Loaded with fresh blueberries. Local delivery (Mon & Fri, 5:30 PM) or pickup (Mon & Fri, 4:00 PM). Tonkawa area only. Order at least 2 days in advance.'
 	);
+}
+
+/**
+ * Deborah's stated price floors, keyed by the product name as it exists in
+ * production. Source: OWNER-BUSINESS-CONTEXT-2026-02-04.md — "Listed prices are
+ * my floor — minimum I need to NET". A product not listed here has no floor.
+ */
+export const PRICE_FLOORS_BY_NAME: Readonly<Record<string, number>> = Object.freeze({
+	'Coffee - 8oz Bag': 1300,
+	'Coffee - 16oz Bag': 2500,
+	'Original Sourdough Loaf': 1000,
+	'Triple Chocolate Sourdough Loaf': 1500
+});
+
+/**
+ * Backfill the floors, idempotently and additively.
+ *
+ * `floor_price_cents IS NULL` in the WHERE clause is load-bearing: once an
+ * operator sets a floor through the API it is theirs, and a redeploy must not
+ * reset it. Nothing is deleted and no price is touched.
+ */
+export function backfillPriceFloors(db: Database.Database): void {
+	const stmt = db.prepare(
+		'UPDATE products SET floor_price_cents = ? WHERE name = ? AND floor_price_cents IS NULL'
+	);
+	const apply = db.transaction(() => {
+		for (const [name, floor] of Object.entries(PRICE_FLOORS_BY_NAME)) stmt.run(floor, name);
+	});
+	apply();
 }
 
 function initSchema() {

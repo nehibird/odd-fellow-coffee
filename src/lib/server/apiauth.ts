@@ -254,24 +254,36 @@ function safeJson(value: unknown): string | null {
  * successful price change into a 500 and, worse, could make the caller retry a
  * mutation that already landed.
  */
-export function recordAudit(db: Database.Database, entry: AuditEntry): void {
-	try {
-		db.prepare(
-			`INSERT INTO api_key_audit
+/**
+ * Insert one audit row, propagating any failure.
+ *
+ * For a MUTATION this is what callers want: run it inside the same
+ * `db.transaction()` as the change so either both land or neither does. See
+ * `catalog.ts`. `recordAudit` is the swallowing wrapper for read paths, where a
+ * lost audit row must not turn a served request into a 500.
+ */
+export function insertAuditRow(db: Database.Database, entry: AuditEntry): void {
+	db.prepare(
+		`INSERT INTO api_key_audit
 			   (key_id, method, path, scope_used, target_table, target_id, request_id, status_code, before_json, after_json)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)`
-		).run(
-			entry.keyId ?? null,
-			entry.method,
-			entry.path,
-			entry.scopeUsed ?? null,
-			entry.targetTable ?? null,
-			entry.targetId === undefined || entry.targetId === null ? null : String(entry.targetId),
-			entry.requestId ?? null,
-			entry.statusCode ?? null,
-			safeJson(entry.before),
-			safeJson(entry.after)
-		);
+	).run(
+		entry.keyId ?? null,
+		entry.method,
+		entry.path,
+		entry.scopeUsed ?? null,
+		entry.targetTable ?? null,
+		entry.targetId === undefined || entry.targetId === null ? null : String(entry.targetId),
+		entry.requestId ?? null,
+		entry.statusCode ?? null,
+		safeJson(entry.before),
+		safeJson(entry.after)
+	);
+}
+
+export function recordAudit(db: Database.Database, entry: AuditEntry): void {
+	try {
+		insertAuditRow(db, entry);
 	} catch (err) {
 		// Loud on purpose. The row is gone, so "who changed this price" is now
 		// unanswerable from the table — the log line is the only remaining copy, and
@@ -568,4 +580,23 @@ export function isAnonymousApiV1Write(
 	if (!inScope) return false;
 	if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
 	return parseBearer(authHeader) === null;
+}
+
+/**
+ * Parse a JSON request body, returning null for anything that is not a JSON
+ * object: malformed JSON, a bare string or number, an array, or `null`.
+ *
+ * Writes take named columns, so an array or a scalar is never a valid body, and
+ * letting one through would reach the validators as `body.name === undefined`
+ * and surface as a confusing field error instead of "that is not a JSON object".
+ */
+export async function parseJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+	let raw: unknown;
+	try {
+		raw = await request.json();
+	} catch {
+		return null;
+	}
+	if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	return raw as Record<string, unknown>;
 }

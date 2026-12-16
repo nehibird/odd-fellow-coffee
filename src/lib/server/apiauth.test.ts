@@ -23,7 +23,8 @@ import {
 	isAnonymousApiV1Write,
 	apiError,
 	AUDIT_RETENTION_DAYS,
-	type ApiLimiters
+	type ApiLimiters,
+	parseJsonBody
 } from './apiauth';
 
 let dir: string;
@@ -766,5 +767,25 @@ describe('isAnonymousApiV1Write — the pre-resolve floor', () => {
 	it('ignores everything outside /api/v1', () => {
 		for (const p of ['/api/checkout', '/api/admin/products', '/api/v1x/products', '/'])
 			expect(isAnonymousApiV1Write(p, 'POST', null)).toBe(false);
+	});
+});
+
+describe('parseJsonBody', () => {
+	function req(body: string): Request {
+		return new Request('http://x/api/v1/products', { method: 'POST', body });
+	}
+
+	it('returns the object for a JSON object body', async () => {
+		expect(await parseJsonBody(req('{"name":"House Blend"}'))).toEqual({ name: 'House Blend' });
+	});
+
+	it('returns null for malformed JSON', async () => {
+		expect(await parseJsonBody(req('{nope'))).toBeNull();
+	});
+
+	it('returns null for a body that is not an object', async () => {
+		for (const body of ['"a string"', '42', 'null', '[1,2]']) {
+			expect(await parseJsonBody(req(body))).toBeNull();
+		}
 	});
 });

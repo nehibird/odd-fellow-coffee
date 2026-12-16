@@ -13,7 +13,8 @@ import {
 	parseLimit,
 	isReadableSettingKey,
 	DEFAULT_PAGE_LIMIT,
-	MAX_PAGE_LIMIT
+	MAX_PAGE_LIMIT,
+	isWritableSettingKey
 } from './resources';
 
 let dir: string;
@@ -323,5 +324,26 @@ describe('the registry is frozen DEEPLY', () => {
 			(RESOURCES.orders.columns as string[]).push('stripe_session_id');
 		}).toThrow();
 		expect(RESOURCES.orders.columns).not.toContain('stripe_session_id');
+	});
+});
+
+describe('isWritableSettingKey', () => {
+	it('allows an operational setting', () => {
+		expect(isWritableSettingKey('drinks_daily_cap')).toBe(true);
+		expect(isWritableSettingKey('pickup_address')).toBe(true);
+	});
+
+	it('refuses the money ceilings even though they are readable', () => {
+		// Otherwise a key with settings:write raises its own limit, then spends past it.
+		for (const key of ['max_charge_cents', 'max_24h_cents']) {
+			expect(isReadableSettingKey(key)).toBe(true);
+			expect(isWritableSettingKey(key)).toBe(false);
+		}
+	});
+
+	it('refuses anything not on the allow-list', () => {
+		for (const key of ['stripe_secret_key', 'smtp_pass', '__proto__', '']) {
+			expect(isWritableSettingKey(key)).toBe(false);
+		}
 	});
 });
