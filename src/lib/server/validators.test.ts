@@ -17,6 +17,10 @@ import {
 	validateDrop
 } from './validators';
 
+function base() {
+	return { name: 'House Blend', category: 'coffee', price_cents: 1400 };
+}
+
 function body(over: Record<string, unknown> = {}) {
 	return { name: 'House Blend', category: 'coffee', price_cents: 1400, ...over };
 }
@@ -341,5 +345,88 @@ describe('validateDrop', () => {
 		expect(() =>
 			validateDrop(drop({ opens_at: '2026-12-16T09:00', closes_at: '2026-12-16T09:00' }))
 		).toThrow(/close/i);
+	});
+});
+
+describe('validateProduct active semantics (review HIGH)', () => {
+	// SQLite returns `active` as the INTEGER 0, and `0 !== false` is true. The old
+	// `body.active !== false ? 1 : 0` therefore turned every PATCH of an inactive
+	// product into a reactivation — including the two drinks that ship inactive on
+	// purpose — and made `{active: 0}` a silent no-op.
+	it('treats an integer 0 as inactive', () => {
+		expect(validateProduct({ ...base(), active: 0 }).active).toBe(0);
+	});
+
+	it('treats false as inactive and an absent value as active', () => {
+		expect(validateProduct({ ...base(), active: false }).active).toBe(0);
+		expect(validateProduct(base()).active).toBe(1);
+	});
+
+	it('round-trips an inactive product through a patch without reactivating it', () => {
+		const existing = { ...base(), id: 5, active: 0, description: '', variants: null, image: null };
+		const merged = mergeProductPatch(existing, { price_cents: 650 });
+		expect(validateProduct({ ...merged, id: 5 }, { requireId: true }).active).toBe(0);
+	});
+});
+
+describe('image validation (review LOW)', () => {
+	it('rejects a non-string image instead of binding it raw', () => {
+		// `{}` reached better-sqlite3 and threw inside the transaction, which
+		// rejectWrite does not recognise, so a bad field surfaced as a 500.
+		for (const image of [42, {}, []]) {
+			expect(() => validateProduct({ ...base(), image })).toThrow(ValidationError);
+		}
+	});
+
+	it('accepts a string or an empty value', () => {
+		expect(validateProduct({ ...base(), image: 'coffee-bag.svg' }).image).toBe('coffee-bag.svg');
+		expect(validateProduct({ ...base(), image: '' }).image).toBeNull();
+		expect(validateProduct({ ...base(), image: null }).image).toBeNull();
+	});
+
+	it('caps the image path length', () => {
+		expect(() => validateProduct({ ...base(), image: 'x'.repeat(256) })).toThrow(
+			/characters or less/
+		);
+	});
+});
+
+describe('drop timestamp shape (review MEDIUM)', () => {
+	function drop2(over: Record<string, unknown> = {}) {
+		return { title: 'Friday Bake', drop_date: '2026-12-18', opens_at: '2026-12-16T09:00', ...over };
+	}
+
+	it('rejects a space-separated timestamp', () => {
+		// The public drops query compares opens_at <= new Date().toISOString(), and
+		// ' ' (0x20) sorts below 'T' (0x54) — so a space-separated opens_at publishes
+		// the drop to the storefront IMMEDIATELY. Same trap as the audit prune.
+		expect(() => validateDrop(drop2({ opens_at: '2026-12-16 09:00' }))).toThrow(/YYYY-MM-DDTHH:MM/);
+		expect(() => validateDrop(drop2({ closes_at: '2026-12-16 23:00' }))).toThrow(
+			/YYYY-MM-DDTHH:MM/
+		);
+	});
+
+	it('rejects free text that would make a drop never appear', () => {
+		for (const opens_at of ['tomorrow 9am', '2026-12-16', '12/16/2026 09:00', '2026-13-01T09:00']) {
+			expect(() => validateDrop(drop2({ opens_at }))).toThrow(ValidationError);
+		}
+	});
+
+	it('accepts the shapes the admin editor and ISO both produce', () => {
+		for (const opens_at of [
+			'2026-12-16T09:00',
+			'2026-12-16T09:00:00',
+			'2026-12-16T09:00:00.000Z',
+			'2026-12-16T09:00Z'
+		]) {
+			expect(validateDrop(drop2({ opens_at })).opens_at).toBe(opens_at);
+		}
+	});
+
+	it('validates the pickup window shapes too', () => {
+		expect(() => validateDrop(drop2({ pickup_start: 'whenever' }))).toThrow(ValidationError);
+		expect(validateDrop(drop2({ pickup_start: '2026-12-18T16:00' })).pickup_start).toBe(
+			'2026-12-18T16:00'
+		);
 	});
 });

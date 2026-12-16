@@ -1,0 +1,703 @@
+# Operator API — PROGRESS LEDGER
+
+**Source of truth for what is done.** Read this FIRST every iteration. Update it after every
+step, before moving on. Never re-do a step marked DONE. Never mark DONE what you have not
+verified — write UNVERIFIED instead.
+
+Plan: `operator-api.plan.md` · Tasks: `operator-api.TASKS.md` · Loop: `operator-api.LOOP.md`
+
+## Status
+
+| PR | Branch | Task | State | Verified how |
+|---|---|---|---|---|
+| PR0 | `fix/subscription-intake` | T0.1 invoice.payment_succeeded + event dedupe | **DONE + DEPLOYED + VERIFIED** | signed clover event -> 200 (was RangeError 500); replay -> `duplicate:true`; claim row `status=done` |
+| PR0 | `fix/subscription-intake` | T0.2 CT date helpers + boundary tests | **DONE + DEPLOYED** | 39/39 green; dates.ts 100% coverage all metrics |
+| PR0 | `fix/subscription-intake` | T0.3 digest overdue catch-up | **DONE + DEPLOYED + VERIFIED** | live: correct secret -> `No deliveries today` (sub 8 due 12/22); wrong/absent secret -> 401 |
+| PR0 | — | T0.4 Stripe webhook events | **DONE 2026-12-15** | endpoint `we_1UdM263AEscrllEAyXp74OFk` now carries all 6 events; verified by re-reading the endpoint |
+| PR0.5 | `fix/webhook-handler-idempotency` | T0.5.1 per-branch handler idempotency (from PR0 review) | TODO — not a blocker | |
+| PR1 | `feat/api-keys-core` | T1.1 schema | **DONE + DEPLOYED + VERIFIED** | 3 tables live; composite PK `(api_key_id,key)` confirmed; CHECK + FK + dup-PK all probed BOTH ways on a copy |
+| PR1 | `feat/api-keys-core` | T1.2 apikeys.ts | **DONE + DEPLOYED** | 53 tests; endpoints land in PR2 so no external probe yet |
+| PR1 | `feat/api-keys-core` | T1.3 tests + coverage gate | **DONE + DEPLOYED** | apikeys.ts 100% stmt/func/line, 97.4% branch; gate tightened 85->90 |
+| PR2 | `feat/api-v1-guard` | T2.1 authorize() 401 vs 403 | **DONE + DEPLOYED + VERIFIED** | live: no header/malformed/unknown -> 401; valid -> 200; revoked -> 401; expired -> 401 |
+| PR2 | `feat/api-v1-guard` | T2.2 recordAudit + X-Request-Id | **DONE + DEPLOYED + VERIFIED** | live: 1 coalesced row per refusal, ZERO anonymous rows |
+| PR2 | `feat/api-v1-guard` | T2.3 shared rate limiter (EXTRACTED) | **DONE + DEPLOYED + VERIFIED** | live: exactly 120x200 then 429 with retry-after; admin login still 200 |
+| PR2 | `feat/api-v1-guard` | T2.4 /api/v1/whoami | **DONE + DEPLOYED + VERIFIED** | live 200, correct payload, no key_hash |
+| PR2 | `feat/api-v1-guard` | T2.5 {ok,data,error} envelope | **DONE + DEPLOYED + VERIFIED** | live headers: no-store, Vary: Authorization, WWW-Authenticate, x-request-id |
+| PR3 | `feat/api-v1-reads` | T3.0 structural /api/v1 guard | **DONE + DEPLOYED + VERIFIED** | live: unknown resource 404 only to an authenticated caller; `__proto__` 404 |
+| PR3 | `feat/api-v1-reads` | T3.1 registry + keyset pagination | **DONE + DEPLOYED + VERIFIED** | live: limit=2 + cursor; `?after=%20` returns 0 items, not page one |
+| PR3 | `feat/api-v1-reads` | T3.2 read routes | **DONE + DEPLOYED + VERIFIED** | live: **403 insufficient_scope** on orders AND subscriptions for a products:read-only key — the proof owed since PR2 |
+| PR3 | `feat/api-v1-reads` | T3.3 audit index + retention | **DONE + DEPLOYED** | idx on api_key_audit(ts); 180-day batched prune; format bug fixed |
+| PR3 | `feat/api-v1-reads` | T3.4 SECURITY: unauthenticated sub cancel closed | **DONE + DEPLOYED + VERIFIED** | live: PATCH/DELETE 403; GET no longer returns shipping_address |
+| PR4 | `feat/api-v1-catalog-writes` | T4.0 PREREQ: withScope + pre-resolve write floor | **DONE (local, gates green) — not yet committed/deployed** | authorization is now structurally prior to mutation |
+| PR4 | `feat/api-v1-catalog-writes` | product/settings/slots/drops writes | **IMPLEMENTED — gates green, review in flight** | 484 tests; every write behind withScope |
+| PR4 | `feat/api-v1-catalog-writes` | floor_price_cents + guard + backfill | **IMPLEMENTED — gates green** | floor enforced on price AND on drop price_cents_override |
+| PR5 | `feat/api-v1-deliveries` | fulfil / skip / reschedule / cancel | TODO | |
+| PR6 | `feat/api-v1-charges` | invoice + refund + idempotency + ceilings | TODO | |
+| PR6 | `feat/api-v1-charges` | /code-review + /security-scan, CRITICALs cleared | TODO | |
+| PR7 | `feat/api-v1-keys` | key mgmt + delegation + cascade revoke | TODO | |
+| PR8 | `docs/api` | API.md + Caleb's key minted out of band | TODO | |
+| PR9 | — | website content writes | NOT STARTED — do not begin | |
+
+## Decisions locked (do not re-ask)
+Scoped keys · off-session charging OFF · audit mandatory · price floors enforced ·
+shared admin password left alone until after PR8 · ceilings $200/charge, $500/24h in `site_settings`.
+
+## T0.4 sequencing — IMPORTANT
+Nehemiah approved the four events on 2026-12-15: `invoice.payment_succeeded`,
+`invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`.
+They are NOT yet enabled, deliberately. Stripe delivers on API version **2026-01-28.clover**,
+where `current_period_end` lives on the subscription ITEM, and `invoice.subscription` moved under
+`invoice.parent.subscription_details`. The current handlers would throw a RangeError
+(`webhook/stripe/+server.ts:427`) on every `customer.subscription.updated` delivery — a 500 retried
+for 3 days until Stripe disables the endpoint. T0.1 must make the handlers version-safe FIRST.
+When T0.1-T0.3 are deployed and verified, say so plainly in the iteration report so the events get
+enabled by hand. Until then, renewals still do not arrive — expected, not a regression.
+
+## Known state at prep time (2026-12-15)
+- Live: PR #17 merged (`1a7f862`), sourdough retired. `npm run check` = 7 errors / 2 warnings on main, all pre-existing.
+- Sub #8 (brennareese10@gmail.com) active, weekly 16oz $23.39, 3 charges paid, hand-patched to
+  `last_fulfilled_at=2026-12-15`, `next_delivery_date=2026-12-22`. **This is the regression test for PR0/PR5.**
+- Stripe webhook subscribed to 2 of 5 handled events — the root cause PR0 exists to fix.
+- Two services share one DB: `web` (SvelteKit :3200) and `admin` (Express :3201).
+
+## Iteration log
+<!-- append: date, what completed, what verified and how, what next, what blocked -->
+
+### 2026-12-15 — iteration 1
+- Branch `fix/subscription-intake` cut from `1a7f862` (main, clean in `src/`; repo carries
+  pre-existing doc/untracked drift that was deliberately NOT touched).
+- **T0.2 DONE (code, not deployed).** New `src/lib/server/dates.ts` + `dates.test.ts`.
+  - Wrote the tests FIRST and confirmed RED (module did not exist) before implementing.
+  - 29/29 green. Covers: month/year rollover, leap day, BOTH DST boundaries, negative counts,
+    malformed-date rejection, monthly clamp (Jan 31 + 1mo = Feb 28 / Feb 29 in a leap year),
+    and the real bug — an instant of 2026-12-08T01:00Z (7pm CT Dec 7) must record as
+    `2026-12-07`, which the test asserts alongside the old `.toISOString().split('T')[0]`
+    behaviour so the regression is pinned.
+  - Deliberately did NOT write a second timezone parser: `todayInChicago` is re-exported from
+    `reservations.ts`, and `parseCalendarDate` was made `export` there rather than duplicated.
+    One America/Chicago offset parser in the codebase, still.
+  - `formatDeliveryDate` uses `timeZone: 'UTC'` — without it a UTC-midnight anchor renders as
+    the previous day in a negative-offset zone.
+  - Patched `src/routes/api/admin/subscriptions/+server.ts` fulfil action to use the helpers.
+- NEXT: T0.3 (digest overdue catch-up), then T0.1 (webhook version-safety + invoice handler).
+
+
+### 2026-12-15 — iteration 1 (continued)
+
+**T0.1 DONE (code, not deployed).** New `src/lib/server/stripeEvents.ts` + 19 tests.
+- ROOT CAUSE CONFIRMED, and it is why the events could not simply be switched on: this account
+  delivers on API version **2026-01-28.clover**, where `subscription.current_period_end` moved to
+  `subscription.items.data[N].current_period_end` and `invoice.subscription` moved to
+  `invoice.parent.subscription_details.subscription`. The old handler did
+  `new Date(undefined * 1000).toISOString()` -> **RangeError** -> 500 on every delivery, retried
+  3 days until Stripe disables the endpoint. Verified against live event payloads before writing code.
+- Readers (`subscriptionPeriodEnd`, `invoiceSubscriptionId`, `invoicePeriodEnd`) return **null**
+  rather than throwing on an unrecognised shape, and the SQL uses `COALESCE(?, current_period_end)`
+  so an unreadable payload cannot blank a value we already hold.
+- `invoice.payment_failed` was ALSO silently broken by the same migration — `invoice.subscription`
+  was undefined, the `if (subId)` guard fell through, and the dunning email was never sent. Fixed.
+- **Event dedupe**: new `processed_stripe_events` table; the handler claims an event id with an
+  atomic `INSERT OR IGNORE` before running, and **releases the claim on throw** so a transient
+  failure is still retried by Stripe. Claim-first prevents two concurrent deliveries both winning;
+  release-on-error prevents permanently dropping a payment event.
+- `POST` split into `POST` + `handleEvent()` so the try/catch wraps every handler. The body kept
+  its nesting depth, so the diff stayed small instead of reformatting 430 lines.
+- **Deviation from the task note, deliberate**: T0.1 said advance `next_delivery_date` when it is
+  "null or in the past". Only the null case is now acted on. Advancing a PAST date would erase the
+  overdue flag the digest raises — exactly how subscription 8 went 13 days unnoticed. A future date
+  is not moved either: billing does not deliver coffee. Reasoned in `shouldSetNextDelivery`.
+
+**T0.3 DONE (code, not deployed).** `daily-digest` now selects `next_delivery_date <= today`
+(Chicago) ordered oldest-first, flags each row `overdue`, renders a red "OVERDUE — was due <date>"
+line, adds an overdue count to the body and `(N OVERDUE)` to the subject, and returns an `overdue`
+count in the JSON. Also fixed its own UTC bug: it had computed `today` from
+`new Date().toISOString()`, so between 6pm and midnight CT it would have skipped a day of
+deliveries and then reported them as overdue.
+
+**Gates on the branch**: `npm run test` 201 passed (was 153) · `npm run check` **6 errors / 2
+warnings, down from 7** · `npm run lint` no newly-flagged files (the two of mine it lists,
+`api/admin/subscriptions` and `api/cron/daily-digest`, were verified DIRTY ON BASE first, so
+`prettier --write` was deliberately NOT run on them) · `npm run build` exit 0.
+
+**Harness error worth remembering**: the first prettier base-check ran on copies in the scratchpad
+and reported ALL SIX files dirty. Prettier resolves `.prettierrc` relative to the file, so outside
+the repo it used defaults. Re-run with the base copies written IN-TREE the real answer was 4 clean,
+2 dirty. Suspect the harness before the subject.
+
+NEXT: /code-review (running), then commit -> PR -> merge -> deploy -> live verify.
+
+### 2026-12-15 — iteration 1, /code-review results
+
+Reviewed at `high` with explicit file paths. **7 findings; 6 fixed, 1 scheduled as PR0.5.**
+
+1. **HIGH — FIXED. A bug I introduced.** Widening the digest query to `<= today` also widened the
+   *customer* reminder loop, which sends "your delivery is scheduled for today / hand-delivered
+   this evening". With no per-day send guard, an overdue subscriber would have received that untrue
+   email once a day, every day — 13 times for subscription 8. Fixed by splitting: the owner digest
+   keeps the full due-or-overdue list; customer reminders now iterate `dueToday` only.
+2. **MEDIUM-HIGH — FIXED.** The claim was committed before any work with no completion marker, so a
+   process death mid-handler (container swap on deploy, OOM, SIGTERM during an awaited Stripe call)
+   left the row behind; Stripe's retry then got a 200 `duplicate` and the payment event was lost for
+   good. Now `claimEvent` -> handler -> `completeEvent`, where only `status='done'` suppresses a
+   retry, and an `in_progress` claim older than `STALE_CLAIM_MINUTES` (15) is reclaimable. A
+   compare-and-set on `ts` means only one of two recovering deliveries retakes it.
+3. **MEDIUM — NOT FIXED, scheduled as PR0.5.** Release-on-throw hands a retry back into handler
+   branches that are not internally idempotent: the reservation branch can strand an order at
+   `pending` forever, and the one-time-order branch can double-decrement stock. Pre-existing shape,
+   made reachable by the new release. Not cheap — it is a correctness refactor of three branches
+   with no tests — so it is written up as its own PR rather than bundled into the intake fix.
+4. **MEDIUM — FIXED.** `invoice.payment_succeeded` set `status='active'` unconditionally, so an
+   out-of-order redelivery after `customer.subscription.deleted` would resurrect a cancelled
+   subscription and start mailing reminders to someone who quit. Now `AND status != 'canceled'`.
+5. **MEDIUM — FIXED, and worse than reported.** `twice_weekly` is a REAL selectable frequency
+   (`ProductCard.svelte:225` literally offers "Twice Weekly (Mon & Fri)", billed by Stripe as a
+   weekly charge at double quantity) and it matched neither arm, falling through to **monthly** —
+   scheduling a weekly-billed customer 30 days out, roughly eight paid-for deliveries never
+   scheduled. Now has an explicit arm: `nextTwiceWeeklyDate` returns the next Monday or Friday,
+   computed arithmetically so there is no unreachable branch. `monthly` is explicit too, and the
+   fallback now logs for genuinely unknown values only. 13 new tests.
+6. **LOW — FIXED.** The digest had silently lost the year from its header and subject. Added
+   `formatDigestDate` (with year) alongside `formatDeliveryDate` (without) — the owner's archive
+   wants a year, a customer's "delivery is Tuesday" does not.
+7. **LOW — FIXED.** "3 Deliveryies Today". Both lines were touched by this PR, so fixed here.
+
+**Reviewer environment note, not a code fault**: 4 claim tests failed on the reviewer's run with
+`NODE_MODULE_VERSION 115 vs 147` — better-sqlite3's native binding against the wrong Node. Run with
+`PATH="/opt/homebrew/opt/node@20/bin:$PATH"` all 218 pass. The reviewer also independently confirmed
+there is no migration gap: `applySchema` runs the inline `CREATE TABLE IF NOT EXISTS` on every
+`getDb()`, so existing databases do gain `processed_stripe_events`.
+
+**Gates after fixes**: test **218 passed** · check **6 errors / 2 warnings** (still below the base's
+7) · build exit 0 · lint no newly-flagged files.
+
+NEXT: commit -> PR -> merge -> deploy -> live verify -> then enable the four Stripe events.
+
+### 2026-12-15 — iteration 1 COMPLETE: PR0 merged, deployed, verified
+
+**PR #18 -> squash-merged to main as `41f9950`.** Commit on branch: `c61bea5`.
+11 files, +991/-53. Branch `fix/subscription-intake` kept (not deleted).
+
+**Deploy**: DB backed up with `sqlite3 ".backup"` to `data/odd-fellow.db.bak-pr0-20261215-204417`
+(integrity ok, 4 subs / 47 orders). `rsync -az ./src/` with **no** `--delete` — itemised output showed
+exactly the 10 expected files (4 new, 6 modified) and nothing else. `docker compose up -d --build web`,
+then `docker compose restart admin` because the schema change touches the shared DB.
+
+**LIVE VERIFICATION — every new guard probed BOTH ways:**
+
+| Probe | Expected | Actual |
+|---|---|---|
+| `/`, `/shop`, `/api/products`, `/reservations` | 200 | 200 |
+| webhook, no signature | 400 | 400 |
+| webhook, bad signature | 400 | 400 |
+| webhook, **valid signature + clover payload** | 200, not a RangeError | `{"received":true}` 200 |
+| webhook, **replay same event id** | deduped | `{"received":true,"duplicate":true}` |
+| claim row after success | `status=done` + `completed_at` | confirmed |
+| subscriptions table after test event | unchanged, no phantom row | 4 rows, ids 4,6,7,8 |
+| digest, correct secret | no deliveries (sub 8 due 12/22) | `{"ok":true,"message":"No deliveries today","sent":0}` |
+| digest, wrong / absent secret | 401 | 401 |
+| `docker compose logs web` since deploy | clean | clean |
+| **REGRESSION sub 8** | untouched | active, weekly, 2339, fulfilled 12-15, next 12-22 |
+
+The valid-signature probe is the load-bearing one: it used a real clover-shaped
+`invoice.payment_succeeded` against a deliberately nonexistent subscription id, so it exercised the
+exact code path that previously threw RangeError, returned 200, and wrote nothing but a claim row.
+
+**T0.4 DONE.** All six events now enabled on `we_1UdM263AEscrllEAyXp74OFk`, verified by re-reading
+the endpoint. **Tomorrow's renewal charge (Wed 2026-12-16, 23:20 UTC) is the first one the app will
+ever actually see.** Worth checking `processed_stripe_events` and sub 8's `current_period_end` after
+it fires — if `current_period_end` advances to 2026-12-23 on its own, the whole intake chain is
+proven end to end against real money.
+
+**TWO HARNESS ERRORS, both mine, both caught by distrusting my own tooling:**
+1. First prettier base-check ran on copies in the scratchpad -> reported ALL SIX files dirty.
+   Prettier resolves `.prettierrc` relative to the file, so outside the repo it used defaults.
+   Re-run with base copies written IN-TREE: 4 clean, 2 dirty. Had I believed it I would have
+   reformatted four clean files.
+2. `tr -d "\"\x27"` in a bash heredoc deletes the LITERAL characters `"`, `\`, `x`, `2`, `7` —
+   `\x27` is not an escape there. It was silently stripping digits out of CRON_SECRET, so the
+   digest looked like it was rejecting a valid secret. Use `--data-urlencode` with the raw value.
+
+**Server git index is still stranded and this is worth fixing properly.** `/opt/odd-fellow-coffee`
+HEAD is `492d1a7` while `src/` was byte-identical to `1a7f862` (verified: 73/73 files by sha256,
+none missing, none extra) — so the "dirty tree" holds NO unique work; it is purely an index left
+behind by rsync deploys, mine included. I deliberately did NOT `git reset`/`checkout` a production
+tree. Proper fix is multi-service support in `/opt/deploy/deploy.sh` so this project stops being
+deployed by file copy; needs Nehemiah's call.
+
+NEXT: PR1 — `feat/api-keys-core` (T1.1 schema, T1.2 apikeys.ts, T1.3 tests + coverage gate).
+
+### 2026-12-15 — iteration 2: PR1 code complete (pre-review)
+
+Branch `feat/api-keys-core` from `41f9950`.
+
+**T1.1** — `api_keys`, `api_key_audit`, `idempotency_keys` added to `SCHEMA` with four indexes
+(`api_keys(prefix)`, `api_keys(parent_key_id)`, `api_key_audit(key_id, ts)`,
+`idempotency_keys(created_at)`). All `CREATE TABLE IF NOT EXISTS`, so `applySchema` creates them on
+existing databases without a migration step.
+
+**T1.2** — `src/lib/server/apikeys.ts`. 20 scopes; token shape `ofc_live_<12 hex prefix>_<64 hex
+secret>`; `mintKey` / `verifyKey` / `hasScope` / `assertSubset` / `normalizeScopes` / `revokeKey` /
+`listKeys`.
+
+**DELIBERATE OVERRIDE OF THE PLAN — SHA-256 instead of bcrypt.** TASKS.md said bcrypt. Three reasons
+it is wrong here, all recorded in the module header:
+1. bcrypt's cost factor defends LOW-entropy secrets (passwords). These keys are 32 bytes from
+   `randomBytes` = 256 bits; brute force is infeasible regardless of hash speed, so the work factor
+   buys nothing.
+2. Every API request verifies a key. bcrypt at default cost adds ~100ms per call — a latency budget
+   these endpoints cannot afford.
+3. bcrypt is a NATIVE module and is **not** a dependency of the `web` service (only of the Express
+   admin), so adding it means node-gyp in the production image.
+Comparison is `timingSafeEqual`, and the digest is computed BEFORE the DB lookup so a real and an
+unknown prefix take the same path.
+
+**Security properties built in deliberately:**
+- Verify proves the SECRET FIRST, then status, then expiry. A caller without the key cannot learn
+  whether a prefix exists, whether it was revoked, or when it expires — a wrong secret and a
+  nonexistent prefix both return `unknown`.
+- Every failure path fails CLOSED: a corrupt `scopes` blob yields `[]` (no permissions) rather than
+  throwing or granting; any status that is not exactly `active` is treated as revoked.
+- `charges:offsession` exists but is never implied by `charges:create`; there is a test asserting
+  exactly that.
+- `assertSubset` is enforced at mint time, so no chain of sub-keys can escalate. Minting from a
+  revoked parent is refused.
+- Cascade revoke uses a recursive CTE over `parent_key_id` and is idempotent (a second call reports
+  0 changes).
+
+**T1.3** — 40 tests. `apikeys.ts` is **100% statements, functions and lines; 97.36% branch**. The
+two unreached branches are provably unreachable defensive fallbacks: a `?? '[]'` on a column declared
+`NOT NULL`, and an `instanceof Error` guard against a driver that always throws `Error`. That is the
+same category `vitest.config.ts` already documents as not worth faking, so this is recorded as
+"effectively full" rather than claimed as 100%.
+**Coverage gate tightened: branches 85 -> 90** (actual 93.93%, leaving ~4 points of headroom). The
+threshold was 8 points below reality, which meant a real regression could pass silently; the config's
+own comment says the gate should sit where measured reality is. Also refreshed that comment, which
+still described a single-file gate.
+
+**`prefixSource` injection**: `MintOptions` takes an optional prefix generator so the
+UNIQUE-collision retry path can actually be executed by a test. A retry loop that has never run is
+exactly where a silent failure hides. Production always uses the default.
+
+**Two self-inflicted problems caught by the gates, not by assumption:**
+1. `npm run check` rose 6 -> 7. The new error was MINE, in the test file: casting `ApiKey` directly
+   to `Record<string, unknown>`. Fixed by going through `unknown`. Back to 6.
+2. The `listKeys` test asserted the returned object contained no `/^\$2[aby]\$/` bcrypt hash — a
+   vestigial assertion that could never fail once hashing moved to SHA-256. Rewritten to read the
+   actual stored hash and assert that exact string is absent from the result, plus a newest-first
+   ordering test. A check that cannot fail is not a check.
+
+**Gates**: test **258 passed** · check **6 errors / 2 warnings** (no rise) · prettier clean on all
+four touched files · build exit 0 · coverage gate holds at the tightened threshold.
+
+NEXT: /code-review (running) -> fix findings -> commit -> PR -> merge -> deploy -> live verify.
+Note PR1 adds NO endpoints, so live verification is limited to proving the tables exist and the app
+still serves; the key paths become externally testable in PR2 (`/api/v1/whoami`).
+
+### 2026-12-15 — iteration 3: PR1 merged, deployed, verified
+
+Paused mid-iteration by peer session `mrnehemiahreese-24` for a multi-session wrap-up, state saved
+to mem0 and the handoff index, then resumed on Nehemiah's instruction (a peer hold does not outrank
+the user). Working tree survived the pause intact — branch, all four files, HEAD still `41f9950`,
+271 tests still green.
+
+**PR #19 -> squash-merged as `deb78cc`.** Branch commit `3604595`. 4 files, +1131/-11.
+
+All 13 /code-review findings fixed before commit. The three that mattered:
+- CRITICAL fail-open: an unparseable `expires_at` minted a PERMANENT key, because
+  `new Date('never').getTime()` is NaN and `NaN <= now` is false. Now refused at mint AND treated
+  as expired on read.
+- HIGH escalation: `assertSubset` only ran when `parentKeyId` was supplied, so an endpoint reading
+  `parent_key_id` from a request body could be told to omit it and would mint an unparented ROOT key
+  with any scope — or, using `listKeys`, nominate its own parent's id and claim the parent's full
+  scope set. Fixed by `mintDelegatedKey`, which derives parent, attribution and ceiling from the
+  VERIFIED CALLER so there is nothing for a body to nominate.
+- HIGH: the cascade walks `parent_key_id` only, so a key attributed to a creator it was not
+  parented to survived that creator's revocation. Attribution without parentage is now refused.
+
+Plus: delegation now bounds LIFETIME (expired parent cannot mint; child expiry clamped to parent's,
+so a 30-day `keys:create` key cannot launder itself into standing access); the cascade is ONE
+statement (SELECT-then-UPDATE could straddle another process's commit — `web` and `admin` share the
+file — and a long chain hit SQLite's variable limit, throwing having revoked NOTHING, a revoke that
+failed open; 1,200-deep chain and a parent cycle both tested); `idempotency_keys` keyed on
+`(api_key_id, key)` so two delegates sending `order-1` cannot read each other's charge response.
+
+**Deploy**: backup `data/odd-fellow.db.bak-pr1-20261215-214840` (integrity ok, 4 subs / 47 orders),
+`rsync -az ./src/` with no `--delete` — itemised to exactly 3 src files + `vitest.config.ts` —
+`docker compose up -d --build web`, `docker compose restart admin`.
+
+**LIVE VERIFICATION — constraints probed BOTH ways, on a `.backup` COPY so nothing wrote to
+production:**
+
+| Probe | Expected | Actual |
+|---|---|---|
+| `/`, `/shop`, `/api/products`, `/reservations` | 200 | 200 (`/drops` 302, unchanged) |
+| api_keys / api_key_audit / idempotency_keys exist | present, empty | present, 0 rows each |
+| idempotency PK columns | `api_key_id,key` | `api_key_id,key` |
+| `status` CHECK vs `'suspended'` | rejected | rejected |
+| FK vs a nonexistent parent | rejected | rejected |
+| duplicate `(api_key_id,key)` | rejected | rejected |
+| same key under a DIFFERENT api_key_id | allowed | allowed |
+| **REGRESSION sub 8** | untouched | active, 2339, fulfilled 12-15, next 12-22 |
+| `docker compose logs web` | clean | clean |
+
+Honest limit: PR1 ships no endpoints, so nothing here proves the key paths over HTTP. That is PR2's
+job — a missing scope must return 403 and a revoked key 401, both against the live site.
+
+**Note for a future reviewer**: the 13 fixes landed AFTER /code-review ran, so the merged diff was
+not itself re-reviewed. Called out in the PR body rather than left implicit.
+
+NEXT: PR2 — `feat/api-v1-guard` (T2.1 requireScope with distinct 401/403, T2.2 audit wrapper +
+X-Request-Id, T2.3 per-key rate limit extracted from the IP limiter, T2.4 /api/v1/whoami,
+T2.5 error envelope).
+
+⏰ WATCH: Wed 2026-12-16 23:20 UTC — Brenna's renewal charge, the first the app will ever see now
+the webhook events are enabled. Check `processed_stripe_events` for the event and whether sub 8's
+`current_period_end` advances to 2026-12-23 unaided.
+
+### 2026-12-15 — iteration 4: PR2 code complete (pre-review)
+
+Branch `feat/api-v1-guard` from `deb78cc`. New: `apiauth.ts`, `ratelimit.ts`, their tests, and
+`src/routes/api/v1/whoami/+server.ts`. Modified: `auth.ts`, `vitest.config.ts`.
+
+**T2.1 — 401 vs 403 kept DISTINCT.** 401 = "I do not know you" (no header, malformed, unknown
+secret, revoked, expired); 403 = "I know exactly who you are and you may not do this". Collapsing
+them makes a scope misconfiguration indistinguishable from an auth outage. A wrong secret and an
+unknown prefix both answer `invalid_key`, matching verifyKey's own refusal to distinguish them, and
+the 403 message names ONLY the scope that was required — listing what the key does hold would turn
+an error message into a capability disclosure (there is a test for that).
+
+**Authorization ORDER is deliberate and tested**: verify -> count -> scope.
+- Verify first because the limiter is keyed on the key id; there is nothing to count an
+  unauthenticated request against, and an anonymous flood must not be able to drain a real key's
+  allowance (tested: 300 garbage requests leave a real key's budget intact).
+- Count BEFORE the scope check, so a key fishing for endpoints it cannot use still burns budget.
+  Counting only successes would make probing free (tested: 120 consecutive 403s then a 429).
+- Scope last, so a 429 preempts a 403.
+
+**T2.3 — the limiter was EXTRACTED, not duplicated, and extracting it exposed a real defect in the
+admin login throttle.** The old code armed `setTimeout(() => loginAttempts.delete(ip), 5 min)` on
+the FIRST failed attempt. The fifth failure set a 15-minute block — and then that timer deleted the
+whole record, block included. **The advertised 15-minute lockout actually expired at most 5 minutes
+after the first attempt**, giving an attacker 5 fresh guesses every 5 minutes instead of every 15.
+The shared limiter consults the block BEFORE and INDEPENDENTLY of the window, so it always runs its
+full duration; there is a test asserting blocked at 14m59s and released at 15m01s. Also fixed: the
+map was unbounded (a memory-exhaustion vector keyed by source IP) and left a timer per IP — now
+bounded with on-demand sweeping and no timers. External behaviour is otherwise identical: 5
+attempts, then refused, cleared on success.
+
+Eviction policy prefers idle entries over blocked ones, so ordinary traffic cannot flush somebody's
+lockout. Under all-blocked pressure it evicts the block closest to release; that fallback is
+documented with its own test and its reasoning, rather than left as an unexamined edge.
+
+**Dead code removed rather than covered**: `hit()` had a `count > limit` branch that is unreachable —
+reaching the limit always arms the block, and an armed block is always in the future, so the next
+call returns from the guard at the top. Writing a test for it would have been theatre; dead code in
+a limiter is worse than uncovered code.
+
+**A test premise of mine was wrong and was corrected, not deleted.** The first eviction test used
+`limit: 1`, which arms a block on every single key — so there were no idle entries to prefer and
+the policy correctly evicted the soonest-to-release, which happened to be the attacker. Replaced
+with a test of the guarantee the design actually makes (limit 5, flood keys stay idle) PLUS a new
+test documenting the all-blocked fallback. Net test count went up, not down.
+
+**Coverage gate FAILED on the first run** (96.18% statements against the 97% floor, 96% functions
+against 100%) because the response helpers were untested. Lowering the threshold is a hard stop, so
+they were tested instead: envelope shape, `Retry-After` only on 429, `WWW-Authenticate` only on 401,
+distinct request ids, and `recordAudit` swallowing a closed-database failure. Now 99.78% statements
+/ 94.11% branches / 100% functions, gate passes.
+
+**Gates**: test **315 passed** · check **6 errors / 2 warnings** (unchanged) · build exit 0 ·
+prettier clean · coverage gate passes.
+
+NEXT: /code-review (running) -> fix findings -> commit -> PR -> merge -> deploy -> live verify.
+PR2 is the first PR with an externally probeable surface: no header 401, bad key 401, revoked 401,
+good key 200, unscoped 403, over-budget 429, audit row present.
+
+### 2026-12-15 — iteration 5: PR2 merged, deployed, verified
+
+**PR #20 -> squash-merged as `fff5dae`** (branch commit `6c5d455`). 9 files, +1413/-35.
+
+**/code-review returned 13 findings; all 13 fixed. One was CRITICAL and it was created by this
+PR's own fix.**
+
+🔴 **Making the login lockout work turned a dormant flaw into a denial of service.**
+`getClientAddress()` returns the raw peer address unless `ADDRESS_HEADER` is set, and it is set
+nowhere — verified on the box: not in `.env`, `docker-compose.yml` or `Dockerfile`. `web` is reached
+over `127.0.0.1:3200` from nginx on the same host, so **every request in the world shared ONE
+throttle bucket**. The `setTimeout` bug was the only thing making that survivable: it deleted the
+record ~5 minutes after the first failure, so a global lockout self-healed. With the block made to
+hold for its full 15 minutes, five wrong passwords from anybody would have locked Deborah out of
+`/admin`, repeatably, with no credentials at all. Fixed in the same change via `clientThrottleKey`:
+CF-Connecting-IP first (the vhost includes `snippets/cloudflare-only.conf`, so the origin accepts
+Cloudflare only), else the LAST `X-Forwarded-For` hop, which nginx appends itself via
+`$proxy_add_x_forwarded_for` and a client cannot forge. **CORRECTION (verified 2026-12-15, after peer
+`mrnehemiahreese-94` challenged it):** I originally recorded that the vhost does not include
+`cloudflare-realip.conf`, so `$remote_addr` was the Cloudflare edge. **That was wrong.**
+`/etc/nginx/conf.d/cloudflare-realip.conf` sets `real_ip_header CF-Connecting-IP` and conf.d is
+included at the HTTP level (`nginx.conf:59`), so it applies to every server block on the box —
+confirmed by `nginx -T` (64 live `set_real_ip_from`, `real_ip_header CF-Connecting-IP`) and
+empirically by the access log carrying real client addresses, not Cloudflare ranges. I had grepped
+only `snippets/` and `sites-enabled/`. Three confusingly similar snippets exist
+(`cloudflare-only.conf`, `cloudflare-real-ip.conf`, `cloudflare-realip.conf`) and `cloudflare-only`
+sets no real_ip at all, which is what made the vhost include list look like the whole story.
+**The fix is unaffected and remains correct at the app layer — the gap was purely that
+`ADDRESS_HEADER` is unset, so adapter-node read the socket address. NOTHING IN NGINX NEEDS
+CHANGING,** and the wrong version of this claim would have sent someone editing a shared snippet for
+no reason. The code comment in `ratelimit.ts` has been corrected (lands with PR3). **Confirmed live: the
+"resolved to a proxy address" warning never fired, so production is keying on a real client IP.**
+
+Other fixes: `NO_SCOPE` is now an explicit sentinel (any falsy scope previously meant "no
+authorization required" — the one genuine fail-open shape in the guard); the money budget is keyed
+on the ROOT ancestor (per-key, a holder of `keys:create` beside `charges:create` could mint N
+children, each a legitimate subset, and collect N times the charge allowance); refusals are audited
+where the secret was proven, coalesced 1-per-key-per-reason-per-5-min, with anonymous refusals not
+audited at all; successful READS deliberately not audited (same write-lock reason `last_used_at` is
+coalesced — `web` and `admin` share the file); `recordAudit` swallows loudly, serialising the lost
+entry; `no-store` + `Vary: Authorization` on every response; and the comment claiming an upstream
+rate-limit control was corrected, because `hooks.server.ts` covers only `/api/checkout` and
+`/api/subscribe`.
+
+**TWO OF MY OWN TESTS WERE NOT CHECKS.** The money-budget test asserted `allowed < 120` while
+looping 40 times, so the maximum achievable value already satisfied it — deleting the money limiter
+left it green. And two fail-open tests narrowed with `if (r.ok) return;` with no preceding
+assertion, so they would have PASSED on exactly the regression they exist to catch. That is the
+second and third "check that cannot fail" I have shipped in this plan. Both fixed. An unreachable
+over-limit branch was DELETED rather than covered.
+
+**LIVE VERIFICATION — every guard probed both directions:**
+
+| Probe | Result |
+|---|---|
+| no header | 401 `missing_credentials` |
+| malformed token | 401 `invalid_key` |
+| unknown key | 401 `invalid_key` (same code — no prefix-existence leak) |
+| valid key | 200, correct payload, `key_hash` absent |
+| 121 requests | **120 x 200, then 429** with `retry-after: 53` |
+| revoked key | 401 `revoked_key` |
+| expired key | 401 `expired_key` |
+| audit rows | 1 `revoked_key` + 1 `rate_limited`, **0 anonymous** |
+| headers | `no-store`, `Vary: Authorization`, `WWW-Authenticate`, `x-request-id` |
+| **admin login** | correct password 200, admin API 200, wrong password 401 |
+| storefront | `/`, `/shop`, `/api/products`, `/reservations` all 200 |
+| **sub 8** | untouched |
+| logs | clean |
+
+Three short-lived verification keys were minted directly in production to do this (the DONE
+criteria requires proving these LIVE, which is impossible without a real key). **All three are now
+revoked**; none was ever active beyond the probe, and no key value was written to chat, the ledger
+or any log. Rows left in place rather than deleted — production rows are not deleted, and the audit
+trail references them.
+
+**⚠️ 403 COULD NOT BE PROVEN LIVE and is NOT claimed.** `whoami` is the only endpoint and it uses
+`NO_SCOPE`, so no scoped surface exists yet. The 403 path is covered by unit tests; the live proof
+the DONE criteria asks for has to wait for PR3's read endpoints.
+
+**Environment incident**: the background review agent ran `npm rebuild` under Node 26, which
+destroyed `better-sqlite3`'s native binding and made all 53 apikeys tests fail with "Could not
+locate the bindings file". Not a code fault. Rebuilt against Node 20; `package-lock.json` untouched.
+Worth knowing that a review subagent can mutate the working environment.
+
+**Carried into PR3, recorded in TASKS.md as non-optional**: nothing structurally requires an
+`/api/v1` route to call `authorize` — route files are outside the vitest collection and
+`hooks.server.ts` has no `/api/v1` guard, so a route that forgets the guard is unauthenticated and
+no gate notices. Also `api_key_audit` has no retention policy and no index on `ts`.
+
+NEXT: PR3 — `feat/api-v1-reads`, starting with that structural guard.
+
+### 2026-12-15 — iteration 6: PR3 gates green, and a real infinite loop found
+
+**🔴 `rootKeyId` INFINITE-LOOPED ON A PARENT CYCLE. Shipped in PR1, found here by a test that hung.**
+
+The symptom looked like tooling: a coverage run producing `RUN v3.2.4` / `Coverage enabled with v8`
+and then nothing for ten minutes, with live vitest processes. It was not tooling.
+
+`revokeKey`'s recursive CTE projects ONLY `id`, so `UNION` dedupes a revisited row and a cycle
+terminates — which is exactly why ITS cycle test passed and looked like proof. `rootKeyId`'s CTE
+also projected `depth`, which increments every iteration, so each revisit of the same id was a
+DISTINCT row that `UNION` had no reason to discard. The recursion ran without bound. The comment on
+it claimed "UNION (not UNION ALL) terminates on a cycle" — true of the other function, false of
+that one, and copied across without re-checking the projection.
+
+Consequence well beyond a hung test: **`authorize` calls `rootKeyId` on EVERY money-scoped request**
+to pick the rate-limit bucket, so a cycle in `parent_key_id` would wedge a request thread
+indefinitely. A cycle is corrupt data rather than something a caller can create, but "cannot
+normally happen" is not a termination argument.
+
+Replaced with an explicit bounded walk carrying a visited set (`MAX_DELEGATION_DEPTH = 64`):
+provably terminating, and the cycle case is now a branch a test can actually reach. Four new tests —
+two-key cycle, self-reference, three-key cycle, and a chain longer than the ceiling.
+
+**Note on how it was found**: the test I wrote for `rootKeyId` was the thing that exposed it, by
+hanging rather than failing. A hanging test is a worse signal than a failing one and reads as a
+tooling problem, which is how it ate twenty minutes across two false diagnoses.
+
+**TWO HARNESS TRAPS in the same stretch, both mine:**
+1. `timeout` DOES NOT EXIST on this Mac. `timeout 300 npx vitest ...` exits 127, and inside a
+   pipeline that reads as a silent success with no output — I nearly concluded vitest was broken
+   when nothing had run at all.
+2. Two concurrent vitest runs (the chained double `--coverage` invocation) wedged with no output.
+   Run ONE at a time.
+
+**Gates, all green:** `npm run test` **378 passed** · coverage **99.84% statements / 94.43% branches
+/ 100% functions**, gate PASSED · `npm run check` **6 errors / 2 warnings, unchanged** · build exit 0
+· prettier clean on every file I touched except `daily-digest/+server.ts`, verified DIRTY ON BASE at
+`fff5dae` with the in-tree base-check method, so `--write` was deliberately not run on it.
+
+Deliberately did NOT launch `/code-review` while a vitest run was in flight: a review subagent has
+already destroyed this workspace's native binding with `npm rebuild`, and the review prompt now says
+not to touch node_modules.
+
+NEXT: /code-review (running) -> fix findings -> commit -> PR -> merge -> deploy -> verify live,
+including the 403 that PR2 could not prove.
+
+### 2026-12-15 — iteration 7: PR3 MERGED, DEPLOYED, VERIFIED (`3c29bf2`, PR #21)
+
+**/code-review found 10 findings. All 10 addressed; 1 deferred to PR4 with a reason.**
+
+🔴 **HIGH — a known IDOR that PR3 would have turned into a mass-cancellation tool.**
+`/api/subscriptions` PATCH and DELETE authorised on `(subscriptionId, customer_email)`. Neither is
+secret: an email is not a credential and `subscriptions.id` is a small sequential integer. The CSRF
+hook rejects a MISMATCHED Origin, so a request with NO Origin (curl) passes. Anyone could pause or
+cancel a stranger's subscription, and GET returned `shipping_address` to whoever guessed an email.
+That was true BEFORE this PR; what PR3 added was scale — a `subs:read` key could page the whole
+subscriber base and harvest every (id, email) pair. Dropping the column would not have fixed it
+either, since `orders:read` exposes emails and ids are guessable.
+**Resolved by DISABLING self-service pause/cancel** (403) and removing `shipping_address` from the
+public GET. Chosen over patching because "no self-serve cancellation" is already settled for this
+business and the real fix needs a per-subscription credential — a signed manage-token or a Stripe
+billing-portal session — which is its own customer-facing flow. ⚠️ Customer-facing change:
+Brenna can no longer pause/cancel from the site. Nehemiah was told explicitly.
+
+Other fixes: settings moved from a regex DENY-list to a key ALLOW-LIST (the deny-list missed
+`smtp_pass`, `stripe_sk`, `*_sid`, `*_auth`, `salt`, `hash`, `dsn`, `webhook_url`); the registry is
+now frozen DEEPLY (shallow freeze still allowed `RESOURCES.products.table = 'api_keys'` while
+`table`/`columns` go into SQL); whitespace/zero/negative cursors are refused instead of restarting at
+page one; the audited method is `request.method` rather than a hardcoded `'GET'` (HEAD is served from
+the GET export); the guard's refusal now picks up the security headers; delegation depth is capped at
+MINT so `rootKeyId`'s ceiling is unreachable — without it a 65-deep chain returned a NON-root
+ancestor and split the money bucket.
+
+**TWO MORE TESTS THAT COULD NOT FAIL (four total now).** The prune tests seeded ISO timestamps; real
+rows come from `CURRENT_TIMESTAMP` as `YYYY-MM-DD HH:MM:SS` with a SPACE where ISO has a `T`. Since
+`' ' < 'T'`, every row from the cutoff DAY sorted below the cutoff whatever its time, so rows half a
+day INSIDE the window were deleted. The tests passed while covering a format production never writes.
+They now seed through `recordAudit` itself. The prune was also one unbounded DELETE holding the write
+lock on a file the admin app shares; now batched.
+
+**LIVE VERIFICATION — every guard both ways:**
+
+| Probe | Result |
+|---|---|
+| no key, known + unknown resource | 401 both — no enumeration |
+| `products:read` key -> products | 200, 14 items |
+| same key -> orders, subscriptions | **403 `insufficient_scope`** (the PR2 debt, now paid) |
+| `api_keys`, `__proto__` as resource | 404 — registry containment |
+| `?limit=2` / `?after=%20` | 2 items + cursor / **0 items, not page one** |
+| settings | only the 11 allow-listed keys |
+| PATCH + DELETE `/api/subscriptions` | 403 / 403 |
+| public GET leaks address | **no** |
+| revoked key | 401 |
+| storefront, sub 8, logs | 200s · untouched · clean |
+
+One short-lived key was minted in production for this and revoked afterwards; its value never
+reached chat, the ledger or a log.
+
+**Gates**: 387 tests · check 6 errors/2 warnings unchanged · build clean · coverage 99.54% statements
+/ 100% functions, gate PASSED · prettier clean on every touched file.
+
+**DEFERRED to PR4, recorded in TASKS.md as non-optional**: the structural guard withholds the
+RESPONSE, not the EFFECT — it runs after `resolve()`, so a mutation would already have landed. It is
+also satisfied by the envelope rather than by authorization, and 404/405 skip it. Fine for reads;
+before ANY write endpoint ships it must become a pre-resolve control or a `withScope` wrapper.
+
+NEXT: PR4 — `feat/api-v1-catalog-writes`, starting with that pre-resolve control.
+
+---
+
+## PR4 · T4.0 — the prerequisite: authorization structurally prior to mutation — DONE (local)
+
+Branch `feat/api-v1-catalog-writes`, cut from `3c29bf2`. Tests written first, RED confirmed.
+
+The PR3 review's deferral said the hooks guard "withholds the RESPONSE, not the EFFECT" — it runs
+after `resolve()`, so for a mutation the write has already landed by the time the envelope is
+checked. Correct for reads, useless for writes. Two layers now:
+
+**`withScope(event, scope, handler, opts)` in `apiauth.ts` — the real control.** The handler is
+unreachable until `authorize()` returns ok, so there is nothing to withhold and nothing to undo.
+Tests prove the handler **does not run** (tracked with a flag, not merely an asserted status) on a
+missing key and on a valid key missing the scope; that a handler throw becomes a generic
+`internal_error` 500 with the exception logged against the request id and never returned; and that
+an undeclared scope still throws loudly rather than quietly executing.
+
+**A pre-resolve floor in `hooks.server.ts`** — `isAnonymousApiV1Write(pathname, method, authHeader)`.
+A mutating `/api/v1` request carrying no credentials never reaches application code. It cannot check
+scope (the hook does not know which scope a route needs), so it is a floor, not the control. A
+`Basic` header counts as uncredentialled; there is a test for that.
+
+**Trap recorded (5th variant of the same lesson).** The first `hooks.server.ts` patch silently failed
+its assertion because prettier had collapsed the import to one line, so the multi-line match missed.
+The suite still passed — `withScope` existed in `apiauth.ts` and nothing yet called it from hooks, so
+a green suite and an unapplied patch looked identical. Verified afterwards by grepping the reference
+count, not by trusting "import updated".
+
+**Gates**: 397 tests passing (8 files) · `npm run check` 6 errors / 2 warnings, unchanged from main.
+
+NEXT in PR4: `products.floor_price_cents` + floor guard + backfill, `validateProduct` extracted to
+`validators.ts`, then the product/settings/slots/drops write endpoints — all behind `withScope`.
+
+
+---
+
+## PR4 · catalog writes — IMPLEMENTED (commit `0bc0bc4`), gates green, review in flight
+
+Products, slots, drops and settings are writable through `/api/v1`, every write routed through
+`withScope` so authorization is structurally prior to the mutation.
+
+**The floor guard, and the two doors it would otherwise have had.**
+`products.floor_price_cents` is additive, backfilled idempotently from the owner's stated figures
+(Coffee 8oz $13.00 · Coffee 16oz $25.00 · Original Sourdough $10.00 · Triple Chocolate Sourdough
+$15.00), keyed on the names that actually exist in production, and only ever filling a NULL — so a
+floor set later through the API survives a redeploy. Two things the obvious implementation misses:
+
+1. **`drop_items.price_cents_override` is a SECOND price for the same product** and checkout honours
+   it. A floor checked only on `products.price_cents` would be walked around by putting the item in
+   a drop. It is now checked there too, before the transaction opens.
+2. **A key holding `products:write` could lower the floor and then lower the price.** A floor may be
+   RAISED through the API, never lowered or removed; lowering one is an owner action. A raise is also
+   checked against the price submitted in the same request, so a write cannot store a row that
+   violates its own floor.
+
+**Known approximation, recorded deliberately.** The owner's figures are what she needs to NET, while
+`price_cents` is gross, so the comparison is weaker than her real requirement by the Stripe fee
+(~2.9% + $0.30). Deriving a gross floor instead would put the floor ABOVE prices the storefront
+already charges ($26.01 vs the live $25.99 on the 16oz) and would block legitimate edits. The
+conservative gross floor is the locked decision; a fee-aware floor is a pricing decision for Deborah.
+
+**One validator, not three.** `validateProduct` moved to `src/lib/server/validators.ts`,
+framework-free (no `@sveltejs/kit` import, so the Express admin and vitest can both load it), and the
+SvelteKit admin editor now calls it — and the floor check — rather than carrying its own copy.
+
+**Mutation and audit in ONE transaction.** `insertAuditRow` (throwing) is used inside the write
+transaction, so a failed audit rolls the change back with it; proven by dropping the table under a
+live update and asserting the price did not move. `recordAudit` (swallowing) remains for read paths
+and for auditing a REFUSED write, where a lost row must not turn a clean 422 into a 500.
+
+**Also refused:** `max_charge_cents` and `max_24h_cents` are readable but NOT writable — a key must
+not be able to raise its own spending ceiling and then spend past it.
+
+**Traps hit this iteration, all mine, all in my own scaffolding rather than the code:**
+- A test asserting `id = 1` after `DELETE FROM products` — AUTOINCREMENT does not reset. Second time.
+- An import-patching script whose `if name not in block` check matched `ValidationError` as a
+  SUBSTRING of `ProductValidationError`, so the import silently never landed.
+- `apiError`'s fifth parameter is extra HEADERS, not error detail: `{ field }` would have been
+  emitted as an HTTP header. Caught before commit; there is now a test asserting no such header.
+- A settings test asserting a key was absent when the seed already sets it. Replaced with the
+  stronger assertion that the accepted half of a rejected patch did not land.
+
+**Gates**: 484 tests · check 6 errors / 2 warnings unchanged · build clean · prettier clean on every
+touched file (`api/admin/products/+server.ts` was ALREADY unformatted on main — verified with an
+in-tree base copy — and is now formatted) · coverage 99.71% statements / 100% functions /
+94.49% branches, gate PASSED.
+
+NEXT: address the review, then PR, squash-merge, deploy (schema change — BOTH services restart),
+verify live both ways.

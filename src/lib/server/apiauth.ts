@@ -116,6 +116,18 @@ export interface AuthorizeOptions {
  *   3. SCOPE last, so a 429 preempts a 403 — being over budget is the more
  *      actionable answer.
  */
+/**
+ * A scope that is neither the sentinel nor a declared scope is a bug in the
+ * caller, not a request to skip authorization. Throwing is correct: a 500 is
+ * vastly preferable to silently serving an unauthorized mutation. This also
+ * catches a typo'd scope string, which would otherwise fail closed invisibly.
+ */
+export function assertKnownScope(scope: string): void {
+	if (scope !== NO_SCOPE && !isValidScope(scope)) {
+		throw new Error(`authorize() called with an unknown scope: ${JSON.stringify(scope)}`);
+	}
+}
+
 export function authorize(
 	db: Database.Database,
 	authHeader: string | null | undefined,
@@ -129,9 +141,7 @@ export function authorize(
 	// caller, not a request to skip authorization. Throwing is correct: a 500 is
 	// vastly preferable to silently serving an unauthorized mutation. This also
 	// catches a typo'd scope string, which would otherwise fail closed invisibly.
-	if (requiredScope !== NO_SCOPE && !isValidScope(requiredScope)) {
-		throw new Error(`authorize() called with an unknown scope: ${JSON.stringify(requiredScope)}`);
-	}
+	assertKnownScope(requiredScope);
 
 	/** Record a refusal once per key per reason per coalescing window. */
 	const auditRefusal = (keyId: number, code: AuthFailureCode, status: number) => {
@@ -542,14 +552,32 @@ export async function withScope(
 ): Promise<Response> {
 	const requestId = newRequestId();
 
-	// Throws on an undeclared scope — deliberately outside the try below, because a
-	// programmer error must surface as a 500 from the framework rather than be
-	// dressed up as a handled failure.
-	const auth = authorize(event.db, event.request.headers.get('authorization'), scope, {
-		...opts,
-		method: event.request.method,
-		path: event.url.pathname
-	});
+	// An undeclared scope is a programmer error and must surface as a framework
+	// 500, never as a handled failure — checked FIRST, before anything touches the
+	// database, so it cannot be confused with the case below.
+	assertKnownScope(scope);
+
+	let auth: AuthOutcome;
+	try {
+		auth = authorize(event.db, event.request.headers.get('authorization'), scope, {
+			...opts,
+			method: event.request.method,
+			path: event.url.pathname
+		});
+	} catch (err) {
+		// authorize runs a real query, and `web` and `admin` share the SQLite file, so
+		// SQLITE_BUSY past the busy_timeout is an expected transient. Letting it
+		// escape made the hooks backstop rewrite it to "this endpoint is
+		// misconfigured" — a retryable lock conflict diagnosed as a permanent fault.
+		console.error(`/api/v1 authorize failed [${requestId}] ${event.url.pathname}:`, err);
+		return apiError(
+			503,
+			'temporarily_unavailable',
+			'The service is briefly unavailable. Retry in a moment.',
+			requestId,
+			{ 'retry-after': '2' }
+		);
+	}
 
 	if (!auth.ok) return apiFailure(auth, requestId);
 

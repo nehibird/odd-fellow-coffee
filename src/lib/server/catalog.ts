@@ -135,6 +135,17 @@ export function createProduct(
 	// Validated BEFORE the transaction opens: a malformed body should not take the
 	// write lock on a database the admin app shares.
 	const v = validateProduct(body);
+	// Drinks are seeded by the app and sold through reservations, paired with a
+	// drinks window and a drink capacity. Creating one here would produce a row the
+	// reservation engine selects on and the storefront excludes, with none of that
+	// setup. The admin editor refuses this too; the API must not be the back door.
+	if (v.category === DRINK_CATEGORY) {
+		throw new ProductValidationError(
+			422,
+			'category',
+			'A drink cannot be created through the API — drinks are seeded by the app and sold through reservations.'
+		);
+	}
 	const floor = readFloorInput(body);
 	assertPriceAtOrAboveFloor(v.price_cents, floor);
 
@@ -258,7 +269,10 @@ export function updateSettings(
 		if (typeof raw !== 'string' && typeof raw !== 'number' && typeof raw !== 'boolean') {
 			throw new ValidationError(400, key, `Setting "${key}" must be a string, number or boolean.`);
 		}
-		normalised.push([key, String(raw)]);
+		// `String(true)` is 'true', and every reader of a flag tests `=== '1'`
+		// (see drinksEnabled). A boolean must become the form the readers understand
+		// or the operator gets a 200 and no effect.
+		normalised.push([key, typeof raw === 'boolean' ? (raw ? '1' : '0') : String(raw)]);
 	}
 
 	const apply = db.transaction((): Record<string, string> => {

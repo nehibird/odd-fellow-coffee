@@ -22,6 +22,7 @@ export const VALID_PRODUCT_CATEGORIES: ReadonlySet<string> = Object.freeze(
 
 export const MAX_NAME_LENGTH = 100;
 export const MAX_DESCRIPTION_LENGTH = 500;
+export const MAX_IMAGE_LENGTH = 255;
 /** $10,000. A price above this is a units mistake, not a product. */
 export const MAX_PRICE_CENTS = 1000000;
 
@@ -87,6 +88,18 @@ function normalizeVariants(raw: unknown): string | null {
 	}
 }
 
+/** Image paths are written into pages, so they are typed and capped like any other text column. */
+function normalizeImage(raw: unknown): string | null {
+	if (raw === null || raw === undefined || raw === '') return null;
+	if (typeof raw !== 'string') {
+		return reject('image', 'Image must be a string path, or null');
+	}
+	if (raw.length > MAX_IMAGE_LENGTH) {
+		return reject('image', `Image path must be ${MAX_IMAGE_LENGTH} characters or less`);
+	}
+	return raw;
+}
+
 export function validateProduct(
 	body: Record<string, unknown>,
 	opts: { requireId?: boolean } = {}
@@ -125,8 +138,12 @@ export function validateProduct(
 		price_cents: price as number,
 		variants: normalizeVariants(body.variants),
 		subscribable: body.subscribable ? 1 : 0,
-		active: body.active !== false ? 1 : 0,
-		image: (body.image as string) || null,
+		// SQLite returns `active` as the INTEGER 0, and `0 !== false` is true, so the
+		// obvious `body.active !== false` turned every PATCH of an inactive product
+		// into a REACTIVATION — the two drinks ship inactive deliberately — and made
+		// `{active: 0}` a silent no-op. Same rule as validateSlot, for the same reason.
+		active: body.active === undefined ? 1 : body.active ? 1 : 0,
+		image: normalizeImage(body.image),
 		...(requireId ? { id: body.id as number } : {})
 	};
 }
@@ -286,6 +303,26 @@ export function isCalendarDate(value: string): boolean {
 	return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
 }
 
+const TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?Z?$/;
+
+const TIMESTAMP_MESSAGE =
+	'Timestamps must be YYYY-MM-DDTHH:MM (optionally with seconds and a trailing Z).';
+
+/**
+ * A drop's opens_at/closes_at are COMPARED, not merely stored: the public route
+ * publishes with `opens_at <= ?` bound to `new Date().toISOString()`. That
+ * comparison is lexicographic, so a space-separated timestamp — the shape
+ * SQLite's CURRENT_TIMESTAMP writes — sorts BELOW an ISO string at the same
+ * instant (`' '` 0x20 < `'T'` 0x54) and publishes the drop to the storefront
+ * IMMEDIATELY. Free text sorts the other way and the drop never appears at all,
+ * with a 201 and no error. So the shape is enforced here, where it can still be
+ * refused.
+ */
+export function isLocalTimestamp(value: string): boolean {
+	const match = TIMESTAMP_RE.exec(value);
+	return match !== null && isCalendarDate(match[1]);
+}
+
 export interface ValidatedDrop {
 	title: string;
 	drop_date: string;
@@ -320,11 +357,14 @@ export function validateDrop(body: Record<string, unknown>): ValidatedDrop {
 			'opens_at is required — a drop with no opening time never opens.'
 		);
 	}
+	if (!isLocalTimestamp(opensAt)) throw new ValidationError(400, 'opens_at', TIMESTAMP_MESSAGE);
 
 	const optional = (key: 'closes_at' | 'pickup_start' | 'pickup_end'): string | null => {
 		const raw = body[key];
 		if (raw === null || raw === undefined || raw === '') return null;
-		return String(raw).trim();
+		const value = String(raw).trim();
+		if (!isLocalTimestamp(value)) throw new ValidationError(400, key, TIMESTAMP_MESSAGE);
+		return value;
 	};
 
 	const closesAt = optional('closes_at');

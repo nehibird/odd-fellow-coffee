@@ -36,6 +36,16 @@ function body(over: Record<string, unknown> = {}) {
 function auditRows() {
 	return db.prepare('SELECT * FROM api_key_audit ORDER BY id').all() as Record<string, unknown>[];
 }
+/** Seed a drink the way the app does — the API is no longer allowed to create one. */
+function seedDrink(name: string, priceCents = 600): number {
+	const r = db
+		.prepare(
+			"INSERT INTO products (name, category, price_cents, active) VALUES (?, 'drinks', ?, 0)"
+		)
+		.run(name, priceCents);
+	return Number(r.lastInsertRowid);
+}
+
 function productCount() {
 	return (db.prepare('SELECT COUNT(*) AS c FROM products').get() as { c: number }).c;
 }
@@ -160,7 +170,7 @@ describe('updateProduct', () => {
 	});
 
 	it('refuses to move a product across the drinks boundary', () => {
-		const drinkId = createProduct(db, meta, body({ name: 'Iced Mocha', category: 'drinks' })).id;
+		const drinkId = seedDrink('Iced Mocha');
 		expect(() => updateProduct(db, meta, drinkId, { category: 'coffee' })).toThrow(/drink/i);
 		expect(() => updateProduct(db, meta, id, { category: 'drinks' })).toThrow(/drink/i);
 	});
@@ -326,11 +336,7 @@ describe('drop writes', () => {
 	});
 
 	it('refuses a drink as a drop item', () => {
-		const drinkId = createProduct(db, meta, {
-			name: 'Iced Mocha',
-			category: 'drinks',
-			price_cents: 600
-		}).id;
+		const drinkId = seedDrink('Iced Mocha');
 		expect(() =>
 			createDrop(db, meta, dropBody({ items: [{ product_id: drinkId, quantity_available: 5 }] }))
 		).toThrow(/cannot be sold in a drop/i);
@@ -507,5 +513,31 @@ describe('rejectWrite', () => {
 		db.exec('DROP TABLE api_key_audit');
 		const res = rejectWrite(db, rejectMeta, new ValidationError(422, 'x', 'nope'), 'r') as Response;
 		expect(res.status).toBe(422);
+	});
+});
+
+describe('review fixes', () => {
+	it('refuses to CREATE a drink through the API, as the admin editor does', () => {
+		// The update path guards the drinks boundary; create did not, so the API
+		// could mint a row the reservation engine selects on and the storefront
+		// excludes, with none of the paired window/capacity setup.
+		expect(() =>
+			createProduct(db, meta, { name: 'Mocha', category: 'drinks', price_cents: 600 })
+		).toThrow(/drink/i);
+		expect(productCount()).toBe(0);
+	});
+
+	it('stores a boolean setting as 1/0, the only form the readers understand', () => {
+		// drinksEnabled() tests `=== '1'`. String(true) is 'true', so a PATCH with a
+		// boolean returned 200 while drink ordering stayed off.
+		expect(updateSettings(db, meta, { drinks_enabled: true }).drinks_enabled).toBe('1');
+		expect(updateSettings(db, meta, { drinks_enabled: false }).drinks_enabled).toBe('0');
+		expect(
+			(
+				db.prepare("SELECT value AS v FROM site_settings WHERE key = 'drinks_enabled'").get() as {
+					v: string;
+				}
+			).v
+		).toBe('0');
 	});
 });

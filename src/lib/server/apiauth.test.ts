@@ -789,3 +789,56 @@ describe('parseJsonBody', () => {
 		}
 	});
 });
+
+describe('withScope and a transient database failure', () => {
+	it('answers 503, not "misconfigured", when the key lookup throws', async () => {
+		// authorize() runs a real query. web and admin share the SQLite file, so
+		// SQLITE_BUSY past the busy_timeout is expected. Letting it escape made the
+		// hooks backstop rewrite it to guard_missing / "endpoint is misconfigured" —
+		// a retryable lock conflict diagnosed as a permanent config fault.
+		const broken = {
+			prepare() {
+				throw new Error('SQLITE_BUSY: database is locked');
+			}
+		} as unknown as Database.Database;
+
+		let ran = false;
+		const res = await withScope(
+			{
+				request: new Request('http://x/api/v1/products', {
+					method: 'POST',
+					headers: { authorization: 'Bearer ofc_live_aaaaaaaaaaaa_' + 'b'.repeat(64) }
+				}),
+				url: new URL('http://x/api/v1/products'),
+				db: broken
+			},
+			'products:write',
+			() => {
+				ran = true;
+				return new Response('nope');
+			}
+		);
+
+		expect(ran).toBe(false);
+		expect(res.status).toBe(503);
+		const payload = await res.json();
+		expect(payload.error.code).toBe('temporarily_unavailable');
+		// The driver's text names the database file; it must not be returned.
+		expect(JSON.stringify(payload)).not.toMatch(/SQLITE_BUSY/);
+		expect(res.headers.get('x-request-id')).toBeTruthy();
+	});
+
+	it('still throws loudly for an undeclared scope, which is a programmer error', async () => {
+		await expect(
+			withScope(
+				{
+					request: new Request('http://x/api/v1/products', { method: 'POST' }),
+					url: new URL('http://x/api/v1/products'),
+					db: {} as unknown as Database.Database
+				},
+				'products:destroy',
+				() => new Response('nope')
+			)
+		).rejects.toThrow(/unknown scope/);
+	});
+});
