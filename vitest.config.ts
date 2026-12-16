@@ -31,7 +31,9 @@ export default defineConfig({
 				'src/lib/server/resources.ts',
 				'src/lib/server/validators.ts',
 				'src/lib/server/catalog.ts',
-				'src/lib/server/deliveries.ts'
+				'src/lib/server/deliveries.ts',
+				'src/lib/server/idempotency.ts',
+				'src/lib/server/charges.ts'
 			],
 			reporter: ['text', 'json-summary'],
 			// Measured reality across the gated server modules. The branch shortfall is

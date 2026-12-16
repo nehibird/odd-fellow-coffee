@@ -217,7 +217,8 @@ const READABLE_SETTING_KEYS: ReadonlySet<string> = new Set([
 	// Decided for the Operator API money ceilings; listed ahead of the PR that
 	// creates them so that PR does not have to remember.
 	'max_charge_cents',
-	'max_24h_cents'
+	'max_24h_cents',
+	'max_24h_refund_cents'
 ]);
 
 export function isReadableSettingKey(key: string): boolean {
@@ -231,7 +232,15 @@ export function isReadableSettingKey(key: string): boolean {
  * and then spend past it, which makes the ceiling decorative. Changing one is an
  * owner action, done in the admin editor or the database.
  */
-const OWNER_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set(['max_charge_cents', 'max_24h_cents']);
+const OWNER_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set([
+	'max_charge_cents',
+	'max_24h_cents',
+	// Added with the refund ceiling in PR6. It was fail-CLOSED without this — an
+	// unlisted key is neither readable nor writable — but it was unreadable too,
+	// so an operator could not see their own refund ceiling through the API. The
+	// same rule as the other two: readable, never writable.
+	'max_24h_refund_cents'
+]);
 
 export function isWritableSettingKey(key: string): boolean {
 	return READABLE_SETTING_KEYS.has(key) && !OWNER_ONLY_SETTING_KEYS.has(key);

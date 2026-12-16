@@ -301,3 +301,49 @@ better-sqlite3 transaction is synchronous, and in WAL a deferred transaction tha
 and then writes against a newer one gets `SQLITE_BUSY_SNAPSHOT` (an exception) rather than a silent
 zero. It is tested by stubbing the UPDATE to report zero changes, so the arm is a check that CAN
 fail rather than one that merely looks like protection.
+
+---
+
+## PR6 review — disposition of all 10 findings
+
+| # | Sev | Finding | Disposition |
+|---|-----|---------|-------------|
+| 1 | **CRITICAL** | The 24h ceiling is bypassable by concurrency: the total is read, then Stripe is awaited, then the row is inserted — so every in-flight request sees a denominator excluding all the others. Probed: five concurrent $200 charges all passed a $500 cap and recorded $1,000. At the money bucket's 10/min one key could move ~$2,000/minute past a $500/day ceiling. | **FIXED** — the amount is now RESERVED atomically with the ceiling read, in one `db.transaction`, as a `pending` `api_charges` row inserted BEFORE Stripe is called. SQLite serialises the transactions, so the second caller sees the first's reservation. Four tests, written RED first, including one that asserts the money is already counted while the provider call is still outstanding. |
+| 2 | HIGH | A successful Stripe charge can leave zero local trace: the charge row and its audit shared one transaction, so a failed audit rolled the charge away — the ceiling's denominator went back to zero and the only trace was a `console.error`. The doc comment claimed the opposite. | **FIXED** — the reservation lands before Stripe and carries no audit row, so it survives an audit failure and keeps counting. `settleCharge` attaches the provider result, writes the audit and stores the idempotent response in one transaction, and on failure logs `CHARGE SETTLED AT PROVIDER BUT NOT RECORDED` with the request id, reservation id, Stripe id and amount, unconditionally and outside the transaction, before rethrowing. The test that asserted the old rollback as desired behaviour was replaced, not kept. |
+| 3 | MED | `assertNoCardData` checked key NAMES only. `{"description":"4242424242424242"}` passed, reached Stripe, and was persisted in plaintext in `api_charges.description`. | **FIXED** — string VALUES are now scanned with a 13–19-digit Luhn check that tolerates the spaces and dashes people type. Luhn as well as length, so a 16-digit order number that fails the checksum is left alone. |
+| 4 | MED | The depth cutoff `return`ed instead of throwing, so card data below level 8 was never examined. | **FIXED** — exceeding the depth is now a 422. A guard that silently gives up reads as protection and is not. |
+| 5 | MED | `callProvider` asserted "Nothing was charged" for every provider exception, and mapped a card DECLINE to 502 `billing_unavailable` — telling the caller a transient outage occurred and inviting retries that can never succeed. | **FIXED** — a decline (`StripeCardError`, `card_declined`, or any `decline_code`) is now **402 `card_declined`** and says retrying will not help. Everything else is 502 and no longer claims nothing was charged: it says the request did not complete and to check Stripe, because asserting the money is safe when it may not be is the more dangerous error. |
+| 6 | MED | `completeIdempotencyKey` ran outside the charge transaction, so a crash between them stranded the claim with a NULL response — every retry then answered 409 "still in progress" until the 7-day prune, and the caller could never learn the outcome or reuse the key. | **FIXED** — the route passes a `completeKey` callback that runs INSIDE the settle transaction, so the charge record and the replayable response commit together or not at all. |
+| 10 | LOW | `completeIdempotencyKey` was a blind UPDATE that never checked `changes`, so a pruned or unclaimed row silently stored nothing and the next retry would re-run the charge. | **FIXED** — asserts `changes === 1` and throws otherwise. Three tests. |
+| 9 | LOW | `datetime(created_at) >= datetime(?)` wrapped the indexed column, making `idx_api_charges_created` unusable and full-scanning on every charge. | **FIXED** — plain `created_at >= ?`, which is correct because SQLite stores `CURRENT_TIMESTAMP` lexicographically. Also `stripe_status IS NOT 'failed'` rather than `!=`, which is NULL-safe. |
+| 7 | MED | Refunds had no bound of any kind: a leaked `charges:refund` key could refund any payment intent in the account at 10/min (~14,400/day). | **FIXED, with one documented limit.** New `max_24h_refund_cents`, default **$1,000** — twice the charge ceiling, so a full day's charges can always be refunded in full and then some. ⚠️ A **full** refund (no `amount_cents`) reserves at zero because the amount is unknown until Stripe answers, so a burst of simultaneous full refunds can overshoot the refund ceiling by the sum of those in flight. Passing `amount_cents` makes the reservation exact; API.md must recommend it. |
+| 8 | MED | An unpaid invoice consumes the ceiling permanently — recorded at creation as `open`, counted at full amount, never reconciled. A caller can exhaust $500/24h with invoices nobody pays. | **ACCEPTED, not fixed — deliberately.** Excluding unsettled invoices from the denominator reopens finding 1 from a different angle: a key could create unlimited invoices, each one a real payment demand sent to a real customer, without ever touching the ceiling. Counting them fails CLOSED, which is the right direction for a limit that exists to bound a key somebody else holds. The cost is that the ceiling can be exhausted by invoices nobody pays, blocking legitimate charges for up to 24 hours. **Proper fix: reconcile `stripe_status` from the `invoice.paid` webhook**, which belongs with PR0.5 (the webhook handler work) rather than here — the webhook currently has no invoice handler at all. Recorded as a known limitation to state in API.md. |
+
+### Found by the security pass, not by the review — and it was my own review fix
+
+`max_24h_refund_cents`, added while fixing finding 7, was in **neither** `READABLE_SETTING_KEYS` nor
+`OWNER_ONLY_SETTING_KEYS`. `isWritableSettingKey` is `READABLE && !OWNER_ONLY`, so an unlisted key is
+fail-CLOSED — a `settings:write` key could not raise its own refund ceiling — but it was also
+unreadable, so an operator could not see their own refund ceiling through the API. Now listed in
+both, the same as the other two ceilings: readable, never writable. A test now asserts that property
+for all three at once, so the next ceiling added cannot miss it.
+
+The review ran before that fix existed, which is exactly why the security pass is a separate step
+and not a formality.
+
+### AgentShield (the deterministic half of `/security-scan`)
+
+Grade **B**, numeric 77. Breakdown: permissions 100, hooks 100, agents 100, mcp 85, secrets 0.
+
+**The secrets score is driven entirely by false positives.** 423 of its 426 "critical" findings are
+`package-lock.json` lines flagged as "Hardcoded Azure storage account key"; they are npm subresource
+integrity hashes (`"integrity": "sha512-…=="`), whose base64 matches the Azure key pattern. Verified
+by reading line 2994, which is literally an `integrity` field.
+
+The remaining three are in `.mcp.json` (an OpenAI key and two mem0 keys). **`.mcp.json` is gitignored
+at `.gitignore:11` and untracked**, so nothing is committed or pushed; they are local developer
+config, not a repository exposure, and not this PR's to change.
+
+**AgentShield found nothing in the money path**, which is expected: its surface is agent, hook, MCP,
+permission and secret CONFIG, not application logic. The money-path security work was the code review
+plus the targeted pass above, and that is where every real finding came from.

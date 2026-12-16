@@ -905,3 +905,81 @@ all. The probe row is left in place (canceled, no delivery date, excluded from t
 the self-service read) rather than deleted.
 
 NEXT: PR6 — charges, the money path. `/code-review` AND `/security-scan`, every CRITICAL cleared.
+
+---
+
+## PR6 · charges — IMPLEMENTED on `feat/api-v1-charges`, gates green, review in flight
+
+`POST /api/v1/charges/{invoice,offsession,refund}`. Two new modules, both framework-free with
+Stripe injected: `idempotency.ts` and `charges.ts`.
+
+**NOTHING HERE EVER TOUCHES A CARD NUMBER.** `assertNoCardData` is the first thing every action
+calls, and it walks the body at EVERY depth, case-insensitively, refusing `card`, `number`,
+`card_number`, `cvc`, `cvv`, `security_code`, `exp_month`, `exp_year`, `expiry`, `exp`. The nested
+case is the one that matters: a client library produces
+`{payment_method: {card: {number: …}}}`, and a top-level check waves that straight through — proven
+by mutating the check to top-level-only and watching two tests fail. A `payment_method` STRING is
+allowed, because that is a token and tokenisation is the point.
+
+**Idempotency, and the three properties it exists for.** `Idempotency-Key` is required on all three
+endpoints.
+1. **Same key + same request → the ORIGINAL response, verbatim**, status and body. Not a fresh
+   charge and not a 409: a retry must be indistinguishable from the first success, or the caller's
+   only safe behaviour is to never retry a charge.
+2. **Same key + DIFFERENT request → 422.** A retry with an edited amount must not be answered with
+   the old response (the caller would believe the new amount was charged) and must not charge the
+   new amount either (the key asserts it is the same operation). Refusing is the only correct
+   answer. Mutating this check out fails its test.
+3. **The key is CLAIMED before the work starts**, as a row with a NULL response, so the primary key
+   makes a concurrent second attempt fail rather than letting both charge. Same claim shape as
+   `stripeEvents.ts`. An in-flight claim answers 409 "retry shortly".
+
+`releaseIdempotencyKey` frees a claim ONLY when it has no stored response — freeing a completed one
+would delete the very record that prevents a double charge, so that guard is mutation-tested too.
+Release on failure is safe precisely because the same key is passed through to Stripe: a retry after
+a provider timeout returns Stripe's original object instead of creating a second charge.
+
+The request hash is canonical — key order does not matter (an ordinary client library serialising
+differently on a retry must not be refused) but ARRAY order does, and types are encoded rather than
+coerced, so `"500"` and `500` cannot collide onto one stored response. It is money.
+
+**The ceilings are the real point of the module.** A scoped key is a key somebody else holds; the
+question is what it can do at its worst. `max_charge_cents` ($200) and `max_24h_cents` ($500), both
+owner-only settings, now actually SEEDED — they were in the readable/owner-only allow-lists since
+PR4 but had never been written to `site_settings`, so until this PR there was nothing to read.
+- The 24-hour total counts charges from **every key**, not per key. The ceiling protects the
+  business; two delegated keys must not each get their own $500.
+- **A refund does NOT buy back room.** Netting refunds off would let a compromised key charge,
+  refund and charge again without limit. Mutation-tested.
+- A missing or corrupt setting falls back to the LOCKED DEFAULT, not to "no ceiling". Mutating the
+  fallback to `MAX_SAFE_INTEGER` fails its test — that is the direction this must never fail in.
+
+**Off-session is behind its own scope and nothing implies it.** `charges:create` does not grant it.
+A delegate who can invoice still cannot reach into a saved card, which is the highest
+chargeback-risk operation in the system.
+
+**A refund is NOT bound by the charge ceilings** — it returns money, and a ceiling that blocked one
+would trap a customer's money behind a limit meant to protect them. The amount recorded is what
+Stripe says it refunded, not what the caller asked for.
+
+**Additive schema:** new `api_charges` table (the 24h denominator — a ceiling that asked Stripe for
+its own total would stop working the moment Stripe was unreachable, which is exactly when a
+compromised key would be hammering it), two indexes, and the two ceiling settings.
+
+**A trap worth recording: a backtick inside a SQL comment terminated the JS template literal.**
+`-- \`kind\` separates charges from refunds` inside the `SCHEMA` string broke the whole module with
+`Expected ";" but found "kind"` 20 lines away. SQL comments in these blocks must never use
+backticks.
+
+**Gates**: 645 tests · check 6 errors / 2 warnings unchanged · build clean · prettier clean ·
+coverage charges.ts 99.36/98.3/100, idempotency.ts 100/97.22/100, all files 99.73/95.85/100,
+gate PASSED.
+
+**Mutation-tested, all five caught:** refunds netting off the 24h total; card-data check reduced to
+top-level; a missing ceiling meaning no ceiling; the request-hash mismatch check removed; the
+release guard removed.
+
+NEXT: address the review, then `/security-scan` (PR6 requires it), clear every CRITICAL, then PR,
+squash-merge, deploy (schema change — BOTH services), verify live. The live probe must cover the
+ceilings, a missing Idempotency-Key, a replayed key, a key reused with a different body, and
+`charges:offsession` being withheld — all WITHOUT a real-card transaction.

@@ -347,3 +347,18 @@ describe('isWritableSettingKey', () => {
 		}
 	});
 });
+
+describe('the money ceilings are readable but never writable', () => {
+	it('covers every ceiling, including the refund one', () => {
+		for (const key of ['max_charge_cents', 'max_24h_cents', 'max_24h_refund_cents']) {
+			expect(isReadableSettingKey(key)).toBe(true);
+			// A key holding settings:write must never be able to raise its own limit
+			// and then spend past it.
+			expect(isWritableSettingKey(key)).toBe(false);
+		}
+	});
+
+	it('still allows an ordinary setting to be written', () => {
+		expect(isWritableSettingKey('drinks_daily_cap')).toBe(true);
+	});
+});

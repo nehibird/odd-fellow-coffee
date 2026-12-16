@@ -25,12 +25,30 @@ export const DRINKS_DEFAULT_CUTOFF_HOUR = 20;
 export const DRINKS_DEFAULT_DAILY_CAP = 12;
 
 /** `site_settings` keys. Use these instead of typing the string. */
+/** $200. The most the API may move in one charge without an owner decision. */
+export const MAX_CHARGE_CENTS_DEFAULT = 20000;
+/** $500. The most the API may move in any rolling 24 hours. */
+export const MAX_24H_CENTS_DEFAULT = 50000;
+/**
+ * $1,000. The most the API may REFUND in any rolling 24 hours.
+ *
+ * Deliberately twice the charge ceiling, so a full day's charges can always be
+ * refunded in full and then some. A refund returns money and should not be hard
+ * to do — but "no limit at all" meant a leaked `charges:refund` key could empty
+ * the Stripe balance at 10 refunds a minute, which is not a safe default for a
+ * key somebody else holds.
+ */
+export const MAX_24H_REFUND_CENTS_DEFAULT = 100000;
+
 export const SETTINGS = {
 	drinksEnabled: 'drinks_enabled',
 	drinksDailyCap: 'drinks_daily_cap',
 	drinksCutoffHour: 'drinks_cutoff_hour',
 	drinksPickupLocation: 'drinks_pickup_location',
 	drinksOrderDays: 'drinks_order_days',
+	maxChargeCents: 'max_charge_cents',
+	max24hCents: 'max_24h_cents',
+	max24hRefundCents: 'max_24h_refund_cents',
 	pickupAddress: 'pickup_address',
 	ownerNotificationEmail: 'owner_notification_email'
 } as const;
@@ -441,6 +459,31 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   status_code INTEGER,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (api_key_id, key)
+);
+
+-- Every movement of money the operator API has caused. This is NOT an echo of
+-- Stripe: it is the denominator of the rolling 24-hour ceiling, and a ceiling
+-- that asked Stripe for its own limit would stop working the moment Stripe was
+-- unreachable — the exact moment a compromised key would be hammering it.
+-- The kind column separates charges from refunds, because a refund moves money
+-- the other way and must not buy back room under the charge ceiling.
+CREATE TABLE IF NOT EXISTS api_charges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  api_key_id INTEGER REFERENCES api_keys(id),
+  kind TEXT NOT NULL CHECK (kind IN ('invoice', 'offsession', 'refund')),
+  -- 'pending' from the moment the amount is RESERVED, before the provider is
+  -- called; then the provider's own status, or 'failed' if it refused. A
+  -- reservation is what makes the ceiling atomic, so it must be inserted in the
+  -- same transaction that reads the ceiling.
+  amount_cents INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'usd',
+  stripe_id TEXT,
+  stripe_status TEXT,
+  customer_ref TEXT,
+  description TEXT,
+  request_id TEXT,
+  idempotency_key TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`;
 
 const SEED = `
@@ -477,7 +520,14 @@ INSERT OR IGNORE INTO site_settings (key, value) VALUES
 ('${SETTINGS.drinksDailyCap}', '${DRINKS_DEFAULT_DAILY_CAP}'),
 ('${SETTINGS.drinksCutoffHour}', '${DRINKS_DEFAULT_CUTOFF_HOUR}'),
 ('${SETTINGS.drinksPickupLocation}', ''),
-('${SETTINGS.drinksOrderDays}', 'monday,tuesday,wednesday,thursday,friday');`;
+('${SETTINGS.drinksOrderDays}', 'monday,tuesday,wednesday,thursday,friday'),
+-- Spending ceilings for the operator API, in cents. OWNER-ONLY: readable through
+-- the API, never writable through it, because a key that can raise its own
+-- ceiling is not limited by one. INSERT OR IGNORE, so an operator who has
+-- already tuned these keeps their values across a redeploy.
+('${SETTINGS.maxChargeCents}', '${MAX_CHARGE_CENTS_DEFAULT}'),
+('${SETTINGS.max24hCents}', '${MAX_24H_CENTS_DEFAULT}'),
+('${SETTINGS.max24hRefundCents}', '${MAX_24H_REFUND_CENTS_DEFAULT}');`;
 
 const INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_res_date_slot ON reservations(reservation_date, time_slot);
@@ -486,7 +536,10 @@ CREATE INDEX IF NOT EXISTS idx_slots_type_day ON time_slots(slot_type, day_of_we
 CREATE INDEX IF NOT EXISTS idx_api_keys_parent ON api_keys(parent_key_id);
 CREATE INDEX IF NOT EXISTS idx_api_key_audit_key_ts ON api_key_audit(key_id, ts);
 CREATE INDEX IF NOT EXISTS idx_api_key_audit_ts ON api_key_audit(ts);
-CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);`;
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
+-- The 24h ceiling sums by time across all keys, so the index is on created_at.
+CREATE INDEX IF NOT EXISTS idx_api_charges_created ON api_charges(created_at);
+CREATE INDEX IF NOT EXISTS idx_api_charges_key ON api_charges(api_key_id, created_at);`;
 
 /**
  * Idempotent drink seed. The SEED block only fires on an empty products table, and
