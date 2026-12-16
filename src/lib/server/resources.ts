@@ -224,6 +224,19 @@ export function isReadableSettingKey(key: string): boolean {
 	return READABLE_SETTING_KEYS.has(key);
 }
 
+/**
+ * The money ceilings are readable but NOT writable through the API.
+ *
+ * A key holding `settings:write` could otherwise raise its own spending limit
+ * and then spend past it, which makes the ceiling decorative. Changing one is an
+ * owner action, done in the admin editor or the database.
+ */
+const OWNER_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set(['max_charge_cents', 'max_24h_cents']);
+
+export function isWritableSettingKey(key: string): boolean {
+	return READABLE_SETTING_KEYS.has(key) && !OWNER_ONLY_SETTING_KEYS.has(key);
+}
+
 export function getResource(name: string | undefined | null): ResourceDef | null {
 	if (!name) return null;
 	return Object.prototype.hasOwnProperty.call(RESOURCES, name)

@@ -19,9 +19,12 @@ import {
 	isUnguardedApiV1Response,
 	unguardedApiV1Refusal,
 	pruneAuditLog,
+	withScope,
+	isAnonymousApiV1Write,
 	apiError,
 	AUDIT_RETENTION_DAYS,
-	type ApiLimiters
+	type ApiLimiters,
+	parseJsonBody
 } from './apiauth';
 
 let dir: string;
@@ -632,5 +635,210 @@ describe('apiError — the general envelope', () => {
 		const res = apiError(429, 'rate_limited', 'slow', 'req-2', { 'retry-after': '30' });
 		expect(res.headers.get('retry-after')).toBe('30');
 		expect(res.headers.get('cache-control')).toBe('no-store');
+	});
+});
+
+describe('withScope — authorization is structurally PRIOR to the handler', () => {
+	const req = (headers: Record<string, string> = {}) =>
+		new Request('https://x/api/v1/products', { method: 'PATCH', headers });
+
+	it('does not run the handler at all when the key is missing', async () => {
+		// The gap this closes: the hooks guard runs AFTER resolve(), so it withholds
+		// the RESPONSE but the mutation has already landed. Here the handler is
+		// unreachable without authorization — there is nothing to withhold.
+		let ran = false;
+		const res = await withScope(
+			{ request: req(), url: new URL('https://x/api/v1/products'), db },
+			'products:write',
+			async () => {
+				ran = true;
+				return new Response('should never happen');
+			},
+			{ limiters, now }
+		);
+		expect(ran).toBe(false);
+		expect(res.status).toBe(401);
+	});
+
+	it('does not run the handler when the key lacks the scope', async () => {
+		const { plaintext } = mint(['products:read']);
+		let ran = false;
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async () => {
+				ran = true;
+				return new Response('should never happen');
+			},
+			{ limiters, now }
+		);
+		expect(ran).toBe(false);
+		expect(res.status).toBe(403);
+	});
+
+	it('runs the handler with the verified key once authorized', async () => {
+		const { plaintext, id } = mint(['products:write']);
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async ({ key, requestId }) => {
+				expect(key.id).toBe(id);
+				expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+				return apiSuccess({ done: true }, requestId);
+			},
+			{ limiters, now }
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ ok: true, data: { done: true } });
+	});
+
+	it('turns a handler throw into an envelope, never a raw stack', async () => {
+		const { plaintext } = mint(['products:write']);
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async () => {
+				throw new Error('SQLITE_CONSTRAINT: products.price_cents something secret');
+			},
+			{ limiters, now }
+		);
+		expect(res.status).toBe(500);
+		const body = await res.json();
+		expect(body.error.code).toBe('internal_error');
+		// The message must not carry the exception text.
+		expect(JSON.stringify(body)).not.toContain('SQLITE_CONSTRAINT');
+		expect(res.headers.get('x-request-id')).toBeTruthy();
+	});
+
+	it('still refuses an undeclared scope loudly rather than running the handler', async () => {
+		const { plaintext } = mint(['products:write']);
+		let ran = false;
+		await expect(
+			withScope(
+				{
+					request: req({ authorization: `Bearer ${plaintext}` }),
+					url: new URL('https://x/api/v1/products'),
+					db
+				},
+				'products:destroy',
+				async () => {
+					ran = true;
+					return new Response('no');
+				},
+				{ limiters, now }
+			)
+		).rejects.toThrow(/unknown scope/);
+		expect(ran).toBe(false);
+	});
+});
+
+describe('isAnonymousApiV1Write — the pre-resolve floor', () => {
+	it('flags a mutating /api/v1 request with no credentials', () => {
+		for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'patch'])
+			expect(isAnonymousApiV1Write('/api/v1/products', m, null)).toBe(true);
+	});
+
+	it('does not flag one that carries a bearer token', () => {
+		expect(isAnonymousApiV1Write('/api/v1/products', 'PATCH', 'Bearer abc')).toBe(false);
+	});
+
+	it('does not flag a malformed scheme as credentialled', () => {
+		// A Basic header is not credentials for this API; it must still be refused.
+		expect(isAnonymousApiV1Write('/api/v1/products', 'PATCH', 'Basic abc')).toBe(true);
+	});
+
+	it('leaves reads to withScope and the backstop', () => {
+		for (const m of ['GET', 'HEAD', 'OPTIONS'])
+			expect(isAnonymousApiV1Write('/api/v1/products', m, null)).toBe(false);
+	});
+
+	it('ignores everything outside /api/v1', () => {
+		for (const p of ['/api/checkout', '/api/admin/products', '/api/v1x/products', '/'])
+			expect(isAnonymousApiV1Write(p, 'POST', null)).toBe(false);
+	});
+});
+
+describe('parseJsonBody', () => {
+	function req(body: string): Request {
+		return new Request('http://x/api/v1/products', { method: 'POST', body });
+	}
+
+	it('returns the object for a JSON object body', async () => {
+		expect(await parseJsonBody(req('{"name":"House Blend"}'))).toEqual({ name: 'House Blend' });
+	});
+
+	it('returns null for malformed JSON', async () => {
+		expect(await parseJsonBody(req('{nope'))).toBeNull();
+	});
+
+	it('returns null for a body that is not an object', async () => {
+		for (const body of ['"a string"', '42', 'null', '[1,2]']) {
+			expect(await parseJsonBody(req(body))).toBeNull();
+		}
+	});
+});
+
+describe('withScope and a transient database failure', () => {
+	it('answers 503, not "misconfigured", when the key lookup throws', async () => {
+		// authorize() runs a real query. web and admin share the SQLite file, so
+		// SQLITE_BUSY past the busy_timeout is expected. Letting it escape made the
+		// hooks backstop rewrite it to guard_missing / "endpoint is misconfigured" —
+		// a retryable lock conflict diagnosed as a permanent config fault.
+		const broken = {
+			prepare() {
+				throw new Error('SQLITE_BUSY: database is locked');
+			}
+		} as unknown as Database.Database;
+
+		let ran = false;
+		const res = await withScope(
+			{
+				request: new Request('http://x/api/v1/products', {
+					method: 'POST',
+					headers: { authorization: 'Bearer ofc_live_aaaaaaaaaaaa_' + 'b'.repeat(64) }
+				}),
+				url: new URL('http://x/api/v1/products'),
+				db: broken
+			},
+			'products:write',
+			() => {
+				ran = true;
+				return new Response('nope');
+			}
+		);
+
+		expect(ran).toBe(false);
+		expect(res.status).toBe(503);
+		const payload = await res.json();
+		expect(payload.error.code).toBe('temporarily_unavailable');
+		// The driver's text names the database file; it must not be returned.
+		expect(JSON.stringify(payload)).not.toMatch(/SQLITE_BUSY/);
+		expect(res.headers.get('x-request-id')).toBeTruthy();
+	});
+
+	it('still throws loudly for an undeclared scope, which is a programmer error', async () => {
+		await expect(
+			withScope(
+				{
+					request: new Request('http://x/api/v1/products', { method: 'POST' }),
+					url: new URL('http://x/api/v1/products'),
+					db: {} as unknown as Database.Database
+				},
+				'products:destroy',
+				() => new Response('nope')
+			)
+		).rejects.toThrow(/unknown scope/);
 	});
 });

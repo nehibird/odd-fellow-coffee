@@ -116,6 +116,18 @@ export interface AuthorizeOptions {
  *   3. SCOPE last, so a 429 preempts a 403 — being over budget is the more
  *      actionable answer.
  */
+/**
+ * A scope that is neither the sentinel nor a declared scope is a bug in the
+ * caller, not a request to skip authorization. Throwing is correct: a 500 is
+ * vastly preferable to silently serving an unauthorized mutation. This also
+ * catches a typo'd scope string, which would otherwise fail closed invisibly.
+ */
+export function assertKnownScope(scope: string): void {
+	if (scope !== NO_SCOPE && !isValidScope(scope)) {
+		throw new Error(`authorize() called with an unknown scope: ${JSON.stringify(scope)}`);
+	}
+}
+
 export function authorize(
 	db: Database.Database,
 	authHeader: string | null | undefined,
@@ -129,9 +141,7 @@ export function authorize(
 	// caller, not a request to skip authorization. Throwing is correct: a 500 is
 	// vastly preferable to silently serving an unauthorized mutation. This also
 	// catches a typo'd scope string, which would otherwise fail closed invisibly.
-	if (requiredScope !== NO_SCOPE && !isValidScope(requiredScope)) {
-		throw new Error(`authorize() called with an unknown scope: ${JSON.stringify(requiredScope)}`);
-	}
+	assertKnownScope(requiredScope);
 
 	/** Record a refusal once per key per reason per coalescing window. */
 	const auditRefusal = (keyId: number, code: AuthFailureCode, status: number) => {
@@ -254,24 +264,36 @@ function safeJson(value: unknown): string | null {
  * successful price change into a 500 and, worse, could make the caller retry a
  * mutation that already landed.
  */
-export function recordAudit(db: Database.Database, entry: AuditEntry): void {
-	try {
-		db.prepare(
-			`INSERT INTO api_key_audit
+/**
+ * Insert one audit row, propagating any failure.
+ *
+ * For a MUTATION this is what callers want: run it inside the same
+ * `db.transaction()` as the change so either both land or neither does. See
+ * `catalog.ts`. `recordAudit` is the swallowing wrapper for read paths, where a
+ * lost audit row must not turn a served request into a 500.
+ */
+export function insertAuditRow(db: Database.Database, entry: AuditEntry): void {
+	db.prepare(
+		`INSERT INTO api_key_audit
 			   (key_id, method, path, scope_used, target_table, target_id, request_id, status_code, before_json, after_json)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)`
-		).run(
-			entry.keyId ?? null,
-			entry.method,
-			entry.path,
-			entry.scopeUsed ?? null,
-			entry.targetTable ?? null,
-			entry.targetId === undefined || entry.targetId === null ? null : String(entry.targetId),
-			entry.requestId ?? null,
-			entry.statusCode ?? null,
-			safeJson(entry.before),
-			safeJson(entry.after)
-		);
+	).run(
+		entry.keyId ?? null,
+		entry.method,
+		entry.path,
+		entry.scopeUsed ?? null,
+		entry.targetTable ?? null,
+		entry.targetId === undefined || entry.targetId === null ? null : String(entry.targetId),
+		entry.requestId ?? null,
+		entry.statusCode ?? null,
+		safeJson(entry.before),
+		safeJson(entry.after)
+	);
+}
+
+export function recordAudit(db: Database.Database, entry: AuditEntry): void {
+	try {
+		insertAuditRow(db, entry);
 	} catch (err) {
 		// Loud on purpose. The row is gone, so "who changed this price" is now
 		// unanswerable from the table — the log line is the only remaining copy, and
@@ -491,4 +513,118 @@ export function pruneAuditLog(
 		if (changes < AUDIT_PRUNE_BATCH) break;
 	}
 	return removed;
+}
+
+export interface WriteContext {
+	key: ApiKey;
+	db: Database.Database;
+	requestId: string;
+}
+
+export interface ScopedEvent {
+	request: Request;
+	url: URL;
+	db: Database.Database;
+}
+
+/**
+ * Run a handler ONLY after authorization has succeeded.
+ *
+ * This is the primary control the structural guard in `hooks.server.ts` is not.
+ * That guard runs after `resolve()`, so for a mutation it withholds the RESPONSE
+ * while the write has already landed — fine for reads, useless for writes. Here
+ * the handler is literally unreachable until `authorize` returns ok, so there is
+ * nothing to withhold and nothing to undo.
+ *
+ * EVERY write route must go through this. A route that calls `authorize` by hand
+ * is one refactor away from someone moving the check below the mutation; a route
+ * that forgets it entirely is caught by the hooks backstop only after the damage.
+ *
+ * A handler throw becomes a generic 500 envelope. The exception text is logged
+ * with the request id and never returned — a SQL constraint message names columns
+ * and values, which is exactly what an error body should not carry.
+ */
+export async function withScope(
+	event: ScopedEvent,
+	scope: string,
+	handler: (ctx: WriteContext) => Promise<Response> | Response,
+	opts: AuthorizeOptions = {}
+): Promise<Response> {
+	const requestId = newRequestId();
+
+	// An undeclared scope is a programmer error and must surface as a framework
+	// 500, never as a handled failure — checked FIRST, before anything touches the
+	// database, so it cannot be confused with the case below.
+	assertKnownScope(scope);
+
+	let auth: AuthOutcome;
+	try {
+		auth = authorize(event.db, event.request.headers.get('authorization'), scope, {
+			...opts,
+			method: event.request.method,
+			path: event.url.pathname
+		});
+	} catch (err) {
+		// authorize runs a real query, and `web` and `admin` share the SQLite file, so
+		// SQLITE_BUSY past the busy_timeout is an expected transient. Letting it
+		// escape made the hooks backstop rewrite it to "this endpoint is
+		// misconfigured" — a retryable lock conflict diagnosed as a permanent fault.
+		console.error(`/api/v1 authorize failed [${requestId}] ${event.url.pathname}:`, err);
+		return apiError(
+			503,
+			'temporarily_unavailable',
+			'The service is briefly unavailable. Retry in a moment.',
+			requestId,
+			{ 'retry-after': '2' }
+		);
+	}
+
+	if (!auth.ok) return apiFailure(auth, requestId);
+
+	try {
+		return await handler({ key: auth.key, db: event.db, requestId });
+	} catch (err) {
+		console.error(`/api/v1 handler failed [${requestId}] ${event.url.pathname}:`, err);
+		return apiError(500, 'internal_error', 'The request could not be completed.', requestId);
+	}
+}
+
+/**
+ * Pre-resolve check for mutating `/api/v1` requests: refuse one that carries no
+ * credentials at all before any handler runs.
+ *
+ * Cheap, and it means an entirely anonymous write never reaches application code.
+ * It cannot check SCOPE — the hook does not know which the route needs — so it is
+ * a floor, not the control. `withScope` is the control.
+ */
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function isAnonymousApiV1Write(
+	pathname: string,
+	method: string,
+	authHeader: string | null
+): boolean {
+	const inScope = pathname === API_V1_PREFIX || pathname.startsWith(`${API_V1_PREFIX}/`);
+	if (!inScope) return false;
+	if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
+	return parseBearer(authHeader) === null;
+}
+
+/**
+ * Parse a JSON request body, returning null for anything that is not a JSON
+ * object: malformed JSON, a bare string or number, an array, or `null`.
+ *
+ * Writes take named columns, so an array or a scalar is never a valid body, and
+ * letting one through would reach the validators as `body.name === undefined`
+ * and surface as a confusing field error instead of "that is not a JSON object".
+ */
+export async function parseJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+	let raw: unknown;
+	try {
+		raw = await request.json();
+	} catch {
+		return null;
+	}
+	if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	return raw as Record<string, unknown>;
 }
