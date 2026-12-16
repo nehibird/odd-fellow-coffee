@@ -247,3 +247,57 @@ Website content writes. Blocked until PR4 ships.
   **"Triple Chocolate Sourdough Loaf" at $17.49**. I mapped the $15.00 floor onto the sourdough loaf.
   It blocks nothing being charged today, but it is my inference about her money, not her instruction.
   **Ask her to confirm $15.00 is the floor for the Triple Chocolate Sourdough Loaf.**
+
+---
+
+## PR5 review — disposition of all 8 findings
+
+| # | Sev | Finding | Disposition |
+|---|-----|---------|-------------|
+| 1 | HIGH | `skip` voids a WEEK of billing for a `twice_weekly` subscriber but advances the delivery date only to the next Mon/Fri — a 3-day advance against a 7-day voided invoice, so a delivery still falls inside the unpaid cycle | **FIXED** — new `nextBillingCycleDate` in `dates.ts`: `skip` now advances by the BILLING interval, `fulfil` still uses the delivery cadence. Stripe bills twice_weekly weekly at double quantity (`stripe.ts` FREQUENCY_MAP), so the two genuinely differ for exactly that one frequency. 7 tests. |
+| 2 | MED | A backdated `delivered_on` sets `next_delivery_date` in the PAST — the state `reschedule` refuses to create — and the daily digest renders it as a permanent red "OVERDUE" | **FIXED** — `rollForwardToFuture` advances ON THE CADENCE until the date is not before today, so a twice-weekly subscriber keeps Mon/Fri instead of moving to whatever day the operator caught up on. Bounded at 400 rolls so a years-old backfill cannot spin in a request handler. The reviewer was right that the documented use case was the one that produced the bug. |
+| 3 | MED | A guarded-write 409 AFTER Stripe already succeeded says "nothing happened" when billing has in fact changed, and strands `cancel_reason` / `canceled_at` / the cleared `next_delivery_date` | **FIXED** — split into two helpers. `applyGuarded` (optimistic concurrency) is now used only by `fulfil` and `reschedule`, which have no external side effect. `applyAfterBilling` keys on the id alone and converges, because once Stripe has changed billing the local write MUST land. The race is real and named: cancelNow → `customer.subscription.deleted` → our own webhook sets `status='canceled'` → a guard on status matches zero rows. Two tests, one per path. |
+| 4 | LOW | `content-length === '0'` contradicts its own comment — a bodyless POST over chunked encoding or HTTP/2 sends no such header and would 400 an ordinary `fulfil` | **FIXED** — the decision is made on the body text, not the header. Present-but-not-an-object is still a 400. |
+| 5 | LOW | `skip` never checks `current_period_end` is in the FUTURE, so a stale value puts `resumes_at` in the past — Stripe refuses or resumes immediately while we record a skip that never happened and the duplicate guard then makes the cycle unskippable | **FIXED** — 422 when the period has already ended. The webhook is the only writer of that column and it has lagged before. |
+| 7 | LOW | `skip` and `cancel` touch Stripe but use the ordinary 120/min bucket, not the money 10/min one | **FIXED** — `money` is now a property of each registry entry and the route passes it to `withScope`. One compromised key could otherwise have issued 120 pause/cancel calls a minute. |
+| 8 | LOW | A retried `fulfil` re-sends "Your coffee is on its way!" and writes a second audit row (the dates were already idempotent) | **FIXED** — recording the same day twice is a double-click, not two deliveries: 409 when `last_fulfilled_at` already equals the delivered date. Same shape as the skip guard. |
+| 6 | LOW | Two writers put two different formats in `last_fulfilled_at` — v1 writes the calendar date `2026-12-16`, the admin writes `2026-12-16T12:00:00.000Z` | **DEFERRED — see below.** |
+
+### Deferral: finding 6, bundled with a WORSE bug it uncovered
+
+⚠️ **THE EXPRESS ADMIN'S FULFIL BUTTON STILL HAS THE BUG `dates.ts` EXISTS TO FIX, and that admin
+is the editor actually deployed.** `admin/routes/subscriptions.js:28-40` computes the next delivery
+with `nextDelivery.toISOString().split('T')[0]` — UTC arithmetic on a UTC VPS — and its frequency
+ladder is `weekly / biweekly / else monthly`, so **`twice_weekly` falls through to the MONTHLY
+branch**. A twice-weekly subscriber fulfilled from the Express admin is scheduled roughly 30 days
+out instead of 3, which is about eight paid-for deliveries never scheduled. This is the same defect
+`nextDeliveryDate` was written to fix in the SvelteKit path and it was never ported.
+
+It is **not fixed in PR5** for one concrete reason: the Express admin is plain ESM JavaScript run by
+`node server.js` with no TypeScript loader (`admin/package.json`), so it cannot import
+`src/lib/server/dates.ts`. The honest fix is one of:
+- add a build step for the `admin` service so it can consume the shared module (preferred — it also
+  unblocks sharing the validators), or
+- have the admin's fulfil button call `POST /api/v1/subscriptions/<id>/fulfil` with a scoped key,
+  which deletes the duplicate logic instead of porting it.
+
+Porting a second copy of the date maths into `admin/lib/` would fix today's symptom and guarantee
+drift, which is exactly what this plan has been avoiding.
+
+**Finding 6 rides along with it**, because its real fix is the same one: the format split exists only
+because the admin has its own date handling. Fixing the format alone — in a function whose
+arithmetic is still wrong — would be churn in a file that has to be rewritten anyway. Note the
+display side too: `admin/lib/helpers.js:14` calls `new Date(dateStr).toLocaleString()`, which renders
+a bare `YYYY-MM-DD` as a fabricated midnight, so whichever direction the column is unified it needs
+a matching helper fix.
+
+**Recommended as PR5.1, before PR6** — it is a live scheduling bug affecting real paid deliveries,
+not a code-quality point.
+
+### One guard that is defence-in-depth, and is tested as such
+
+`applyGuarded`'s zero-rows-changed arm cannot be reached by interleaving inside one process — a
+better-sqlite3 transaction is synchronous, and in WAL a deferred transaction that read a snapshot
+and then writes against a newer one gets `SQLITE_BUSY_SNAPSHOT` (an exception) rather than a silent
+zero. It is tested by stubbing the UPDATE to report zero changes, so the arm is a check that CAN
+fail rather than one that merely looks like protection.

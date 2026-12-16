@@ -89,6 +89,12 @@ export function applySchema(db: Database.Database) {
 		// real prices INSIDE the variants JSON, so one column cannot express both.
 		'ALTER TABLE products ADD COLUMN variant_floors_json TEXT DEFAULT NULL',
 		'ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT',
+		// Delivery lifecycle (PR5). `last_skipped_cycle_end` stores the
+		// current_period_end that was skipped, which is an exact "already skipped this
+		// cycle" test — that column only moves when the cycle rolls over.
+		'ALTER TABLE subscriptions ADD COLUMN last_skipped_at TEXT',
+		'ALTER TABLE subscriptions ADD COLUMN last_skipped_cycle_end TEXT',
+		'ALTER TABLE subscriptions ADD COLUMN canceled_at TEXT',
 		'ALTER TABLE orders ADD COLUMN tracking_number TEXT',
 		// Event claim lifecycle. Additive so a database created by an earlier build
 		// of this same branch still gains the columns.

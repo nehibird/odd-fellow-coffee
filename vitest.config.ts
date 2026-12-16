@@ -30,7 +30,8 @@ export default defineConfig({
 				'src/lib/server/ratelimit.ts',
 				'src/lib/server/resources.ts',
 				'src/lib/server/validators.ts',
-				'src/lib/server/catalog.ts'
+				'src/lib/server/catalog.ts',
+				'src/lib/server/deliveries.ts'
 			],
 			reporter: ['text', 'json-summary'],
 			// Measured reality across the gated server modules. The branch shortfall is

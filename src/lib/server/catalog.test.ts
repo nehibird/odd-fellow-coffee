@@ -628,3 +628,22 @@ describe('variant floors through the catalog (live-verification finding)', () =>
 		);
 	});
 });
+
+describe('rejectWrite error codes', () => {
+	it('names a 409 a conflict rather than an invalid request', () => {
+		const res = rejectWrite(db, meta, new ValidationError(409, 'status', 'wrong state'), 'rid');
+		expect(res?.status).toBe(409);
+	});
+
+	it('names a 502 a billing failure', () => {
+		const res = rejectWrite(db, meta, new ValidationError(502, 'billing', 'stripe refused'), 'rid');
+		expect(res?.status).toBe(502);
+	});
+
+	it('records the refusal in the audit log', () => {
+		const before = (db.prepare('SELECT COUNT(*) AS c FROM api_key_audit').get() as { c: number }).c;
+		rejectWrite(db, meta, new ValidationError(409, 'status', 'wrong state'), 'rid');
+		const after = (db.prepare('SELECT COUNT(*) AS c FROM api_key_audit').get() as { c: number }).c;
+		expect(after).toBe(before + 1);
+	});
+});

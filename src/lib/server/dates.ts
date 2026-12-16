@@ -130,6 +130,33 @@ export function nextDeliveryDate(fromDate: string, frequency: string | null | un
 }
 
 /**
+ * The next date one BILLING cycle after `fromDate` — which is not always the next
+ * delivery date.
+ *
+ * `twice_weekly` is why this function exists. Stripe bills it WEEKLY at double
+ * quantity (`stripe.ts` FREQUENCY_MAP), while its DELIVERIES fall on the next
+ * Monday or Friday. Advancing a skip by `nextDeliveryDate` would void a whole
+ * week of billing and skip only one of that week's two deliveries, so the
+ * customer still gets a delivery inside the cycle they were not charged for.
+ *
+ * Every other frequency has a billing interval equal to its delivery interval,
+ * so for them this agrees with `nextDeliveryDate` exactly.
+ */
+export function nextBillingCycleDate(
+	fromDate: string,
+	frequency: string | null | undefined
+): string {
+	if (frequency === TWICE_WEEKLY || frequency === WEEKLY) return addCalendarDays(fromDate, 7);
+	if (frequency === BIWEEKLY) return addCalendarDays(fromDate, 14);
+	if (frequency !== MONTHLY) {
+		console.error(
+			`nextBillingCycleDate: unknown frequency ${JSON.stringify(frequency)}; using monthly`
+		);
+	}
+	return addCalendarMonths(fromDate, 1);
+}
+
+/**
  * Whether a stored delivery date is already past in Chicago.
  *
  * A null or empty date is NOT overdue: an unscheduled subscription is not a
