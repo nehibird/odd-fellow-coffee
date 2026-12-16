@@ -701,3 +701,60 @@ in-tree base copy — and is now formatted) · coverage 99.71% statements / 100%
 
 NEXT: address the review, then PR, squash-merge, deploy (schema change — BOTH services restart),
 verify live both ways.
+
+---
+
+## PR4 · MERGED `d487806` + follow-up PR #23 MERGED `fad11f3` — DEPLOYED AND VERIFIED LIVE
+
+**PR #23 exists because live verification caught my own guard watching the wrong column.**
+`Coffee` (id 12) is the ONLY sellable coffee, and its real per-size prices live INSIDE
+`variants` JSON — `price_cents` holds just the 8oz figure. A `products:write` key could
+rewrite `variants` to `16oz: 500` and the floor on `price_cents` never looked. The two
+products that DID carry floors (ids 1–2) are inactive, so as shipped PR4's floors
+constrained nothing that was for sale. Same bypass shape as `drop_items.price_cents_override`,
+which I caught in PR4; the variants version I filed as "a schema question" and that was wrong.
+Fix: `products.variant_floors_json` (additive), `VARIANT_FLOORS_BY_NAME` backfill,
+`assertVariantPricesAtOrAboveFloor` enforced on create, update, and the admin editor, and the
+column itself owner-only.
+
+**Deploy 2026-12-16 12:37–12:41 UTC** — no concurrent build (checked), `sqlite3 ".backup"`
+→ `/root/ofc-backups/odd-fellow-20261216T123733Z.db` (integrity ok, 14 products / 4 subs /
+47 orders), `rsync -az` src only without `--delete`, `docker compose up -d --build web`,
+`docker compose restart admin` (schema change ⇒ both). Columns `floor_price_cents` and
+`variant_floors_json` present; product 12 backfilled `{"8oz":1300,"16oz":2500}`; no price moved.
+
+**VERIFIED LIVE, both ways** (short-lived key minted in the DB, probed, REVOKED; value never
+written anywhere):
+
+| probe | result |
+|---|---|
+| 16oz rewritten to $5.00 inside `variants` | **422** `Variant "16oz" at $5.00 is below the floor of $25.00` |
+| 8oz rewritten to $5.00 inside `variants` | **422** floor of $13.00 |
+| variants at/above floor | **200** accepted |
+| `products.price_cents` below floor | **422** floor of $10.00 |
+| price above floor | **200** accepted |
+| lower the floor itself | **422** raise-only |
+| write `variant_floors_json` | **422** owner-only |
+| `products:read`-only key, GET | **200** |
+| `products:read`-only key, PATCH | **403** `insufficient_scope` |
+| key without `settings:write`, PATCH settings | **403** |
+| anonymous write | **401** + `www-authenticate`, CSP, `x-frame-options: DENY`, nosniff, referrer-policy |
+| revoked key | **401** `revoked_key` |
+
+`api_key_audit` holds a row for every one of those — mutations with full before/after JSON,
+refusals coalesced. Logs clean (one line, "Listening"). oddfellowcoffee.com 200.
+**Subscription 8 untouched**: active, 2339, product 12, `16oz - Whole Bean`, next 2026-12-22.
+
+⚠️ **MY OWN PROBE CLOBBERED TWO PRODUCTION ROWS, and this is the lesson.** The two
+"accepted write" probes were real writes: product 4's price 1179 → 1200, and — the bad one —
+product 12's `grinds` went from `["Whole Bean","Drip","French Press","Espresso"]` to
+`[{"name":"Whole Bean"}]`, because my probe body sent only the one grind. For ~3.5 minutes the
+live storefront offered one grind instead of four on the only coffee it sells. Caught by
+diffing the live rows against the pre-deploy backup, restored from it by `ATTACH` + `UPDATE`
+(no delete), and confirmed on the public endpoint. The floor guard is not at fault — it has no
+opinion about grinds — but **a PATCH probe that sends a whole JSON column overwrites every part
+of it that the probe did not think about.** Probe the ACCEPT path on a throwaway row, or send
+back the exact column you read; never improvise a partial object for a live row. The audit
+rows (ids 8 and 10) are what made the restore exact.
+
+NEXT: PR5 — deliveries (fulfil / skip-a-week / reschedule / cancel).
