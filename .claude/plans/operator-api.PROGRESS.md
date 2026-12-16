@@ -1180,3 +1180,79 @@ All twelve probe keys from PR4 onward are now revoked; the rows are left in plac
   ROWS still can. Needs a number from Nehemiah (100 is sane), to land with the API docs.
 
 NEXT: PR8 — API.md, and the steps for handing Caleb his key.
+
+---
+
+## PR8 · API.md — MERGED `77ea56e` (PR #27) — DEPLOYED AND VERIFIED LIVE · **PLAN COMPLETE**
+
+Deploy 2026-12-16 14:53–14:57 UTC. No concurrent build. Backup
+`/root/ofc-backups/odd-fellow-20261216T145330Z.db`, integrity ok. `rsync -az` of `src/` plus
+`API.md`; `web` rebuilt because the daily digest changed. Shop 200, admin 302,
+oddfellowcoffee.com 200, `whoami` 401 unauthenticated, logs clean.
+
+**686 lines at the repo root.** Written from the frozen registries rather than from memory, then
+checked against the live service BEFORE review — `whoami`'s nine fields matched exactly, the
+pagination envelope matched field for field, `limit` clamped to 100 and fell back to 50, `?after=`
+advanced without overlap, `settings` returned exactly the fourteen documented keys, withheld keys
+404'd.
+
+### The review found a REAL DEFECT, not a doc error
+
+⚠️ **`pruneIdempotencyKeys` was written with a 7-day window and never wired to anything.** Only
+`pruneAuditLog` was. So idempotency keys were honoured **for ever**: reusing a key a month later
+with a different amount answered 422, and reusing it with the same body silently replayed a
+month-old response instead of charging. Now runs on the daily digest beside the audit sweep, in its
+own try/catch so a prune failure cannot take down the delivery digest. **Verified in the deployed
+bundle** (`grep "idempotency_keys: pruned" /app/build` hits `_server.ts-DejBITrf.js`).
+
+A retention policy that exists only in a comment is not a retention policy.
+
+### Three documented claims were materially WRONG
+
+| Claim I wrote | What the code actually does |
+|---|---|
+| "Limits are per key id, so a delegated key has its own budget" | The **money** bucket is keyed on `rootKeyId`, so a key and everything delegated from it **share one 10/min budget**. Deliberate: keyed per key, a holder of `keys:create` + `charges:create` could mint N children, each a legitimate strict subset, and collect N times the charge allowance. The consequence an integrator must size for — a delegate spending the budget rate-limits the OWNER — is now documented. |
+| "POST/PATCH on a resource with no create answers 405, or 403 for a read-only key" | `orders`, `subscriptions` and `reservations` have no writer, so the route passes `NO_SCOPE` and answers **404 `unknown_resource`** — no scope is checked at all. Wrong twice. 405 happens in exactly four places, now listed. |
+| "Every mutation writes its audit row in the same transaction, so a change that cannot be attributed is rolled back" | **Inverted on the money path, on purpose.** The reservation lands before Stripe and WITHOUT an audit row, so a failed audit cannot roll back a charge Stripe already took and leave the ceiling forgetting money that really moved. Now documented, including the `CHARGE SETTLED AT PROVIDER BUT NOT RECORDED` log line. |
+
+**The `WRITERS` comment in `catalog.ts` made the same wrong 405 claim** — which is where the doc
+inherited it from. Corrected, with a note saying the PR8 review traced it back there.
+
+Eleven smaller corrections: the `offsession` request shape (the highest-risk endpoint had no
+example at all), the three `cancel` refusals, the drinks/drops write rules, a replayed `POST /keys`
+answering 200 where the original answered 201, `invalid_id` being write-only, the 180-day audit
+retention, the three derived Stripe idempotency keys, `www-authenticate`, `guard_missing`, the
+same-key-different-endpoint refusal, and the depth cap being 63 links rather than 64.
+
+### Every corrected claim re-verified live
+
+Probed with a key that HOLDS the write scopes, so a 403 could not be mistaken for the real answer:
+`POST`/`PATCH` on all three read-only resources → **404 unknown_resource**; all four 405 cases →
+**405**; bad id on a read → **404**, on a write → **400**; `category: "drinks"` → **422**; a drop
+with no items → **400**; 401 carries `www-authenticate`. Products still 14 (no probe row created),
+`api_charges` still 0, **subscription 8 untouched**.
+
+---
+
+# PLAN COMPLETE — PR0 through PR8 merged, deployed and verified live
+
+| PR | Merge | Subject |
+|---|---|---|
+| PR0 | `41f9950` | groundwork |
+| PR1 | `deb78cc` | shipping |
+| PR2 | `fff5dae` | scoped API keys |
+| PR3 | `3c29bf2` | `/api/v1` reads, and closing an unauthenticated cancel path |
+| PR4 | `d487806` | catalog writes with an enforced price floor |
+| PR4.1 | `fad11f3` | the variant price floor PR4 missed |
+| PR5 | `24a3b9b` | deliveries — fulfil, skip, reschedule, cancel |
+| PR6 | `afd7f66` | charges — invoice, off-session, refund, with real ceilings |
+| PR7 | `55033f6` | key management and delegation |
+| PR8 | `77ea56e` | API.md and the idempotency retention sweep |
+
+**Still outstanding and NOT verifiable from here** — carried into the final report:
+- Brenna's renewal at 2026-12-16 23:20 UTC has not happened yet (it is ~14:57 UTC). The first
+  renewal this app will ever see still needs checking: `processed_stripe_events`, and whether
+  sub 8's `current_period_end` advanced to 2026-12-23 unaided.
+- No charge, invoice or refund has ever been created through this API. Accept paths are covered
+  only by tests against an injected fake client.
+- The accept paths of `skip` and `cancel-at-period-end` were never exercised against Stripe.
