@@ -682,9 +682,18 @@ export interface ResourceWriter {
  * Which resources accept writes, and through which scope.
  *
  * Frozen and explicit, for the same reason the read registry is: the alternative
- * is a route deriving a table name from the URL. `orders`, `subscriptions` and
- * `reservations` are deliberately absent — those are PR5 and PR6, and a resource
- * missing here answers 405 rather than silently accepting a write.
+ * is a route deriving a table name from the URL.
+ *
+ * `orders`, `subscriptions` and `reservations` are deliberately absent. Orders
+ * arrive from checkout, reservations from the booking flow, and subscriptions are
+ * changed through the delivery actions in `deliveries.ts` rather than by patching
+ * columns.
+ *
+ * A resource missing here answers **404 `unknown_resource`**, not 405 — the route
+ * passes `NO_SCOPE` when `getWriter` returns null, so there is no scope to check
+ * and nothing to report as method-not-allowed. (This comment said 405 until the
+ * PR8 doc review traced the claim back to here; 405 is what a resource that HAS a
+ * writer but not this verb returns.) Either way nothing silently accepts a write.
  */
 export const WRITERS: Readonly<Record<string, ResourceWriter>> = Object.freeze({
 	products: Object.freeze({
