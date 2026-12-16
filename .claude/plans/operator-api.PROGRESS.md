@@ -1051,3 +1051,64 @@ anything.
 
 NEXT: PR7 — key management and delegation (`keys:create`, `keys:read`, strict-subset enforcement,
 revoke cascade, plaintext shown once and never logged).
+
+---
+
+## PR7 · key management and delegation — IMPLEMENTED on `feat/api-v1-keys`, gates green, review in flight
+
+`GET /api/v1/keys` (`keys:read`), `POST /api/v1/keys` (`keys:create`),
+`DELETE /api/v1/keys/<id>` (`keys:create`). New `src/lib/server/keymanagement.ts`.
+
+**The minting mechanics already existed from PR2** — `mintDelegatedKey`, `assertSubset`, the expiry
+clamp, the depth cap, `revokeKey`'s cascading CTE. PR7 adds the AUTHORIZATION around them, which is
+a different question: not "is this a valid delegation" but "may this caller see or touch this key
+at all". Two properties that did not exist before:
+
+1. **A caller sees only its own subtree.** `listKeys` returns every key in the system WITH ITS
+   SCOPES — handed to a delegate, that is a map of every permission in the business and which key
+   to steal for it. `listKeysForCaller` returns the caller and its descendants, never its parent
+   and never a sibling. Mutation-tested by replacing the recursive CTE with `WHERE ? IS NOT NULL`.
+2. **A caller may revoke only within its own subtree.** Otherwise the first delegate holding
+   `keys:create` could revoke the owner's key and lock the owner out of their own shop in one call.
+   Mutation-tested by deleting the subtree check.
+
+**Out-of-subtree answers 404, not 403.** A 403 confirms the id exists, and key ids are small
+sequential integers, so it would be a free count of how many keys the business has. Missing and
+forbidden are deliberately indistinguishable.
+
+**`DELETE` costs `keys:create`,** not a scope of its own: the frozen scope list has no
+`keys:revoke`, and the power to mint a delegate is the natural home for the power to take it back.
+
+**The plaintext is returned once and stored nowhere** — not in the database, not in the audit log,
+not in a server log. The audit records the lookup PREFIX, which is the public half and is what makes
+"which key did this" answerable. A test asserts the full token AND its secret half are absent from
+`api_key_audit`, and mutating the audit call to include the plaintext fails it.
+
+**Derived fields are REFUSED, not ignored.** `parent_key_id`, `created_by_key_id`, `owner_user_id`
+and `status` in a request body are a 422 naming the field. Silently dropping `parent_key_id` would
+leave the caller believing they had minted an unparented root key, and they would hand out something
+that does not do what they were told it does.
+
+**The termination trap was handled explicitly, not by analogy.** `isInCallerSubtree` walks UP with a
+`seen` set and a bounded loop rather than using a CTE at all, because a termination claim does not
+transfer between CTEs: `rootKeyId`'s projected `depth`, so every revisit of a cycled row was
+DISTINCT and `UNION` never terminated, while `revokeKey`'s projecting only `id` was genuinely safe.
+`listKeysForCaller` reuses the SAFE shape and says so in a comment. Two tests cover it — a
+deliberate parent cycle, and a 70-link chain proving the depth bound gives a safe "no" rather than
+hanging.
+
+**Two defects of my own, found by the tests before the review:**
+- `normalizeScopes` throws a plain `Error` for an empty scope list, which escaped as a 500 on a
+  request whose fault is entirely the caller's. It is now wrapped, so every rule that function
+  enforces — present and future — answers 422.
+- `toView` was dead code: three endpoints each built the view inline. Collapsed into one `rowToView`
+  plus a shared `VIEW_COLUMNS` constant, so the column list exists in one place and `key_hash` is
+  not in it. Three copies is three places for the hash to creep back into a response.
+
+**Gates**: 703 tests · check 6 errors / 2 warnings unchanged · build clean · prettier clean ·
+coverage keymanagement.ts 100% statements / 100% functions / 92.45% branches, all files
+99.81 / 95.68 / 100, gate PASSED.
+
+NEXT: address the review, then PR, squash-merge, deploy (NO schema change this time — web only),
+verify live: a child cannot exceed its parent, revoking a parent kills the subtree, a delegate
+cannot see or revoke the owner's key, and the plaintext never appears in `api_key_audit`.
