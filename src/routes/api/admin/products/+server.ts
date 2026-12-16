@@ -5,7 +5,8 @@ import { DRINK_CATEGORY, getDb } from '$lib/server/db';
 import {
 	ValidationError,
 	validateProduct,
-	assertPriceAtOrAboveFloor
+	assertPriceAtOrAboveFloor,
+	assertVariantPricesAtOrAboveFloor
 } from '$lib/server/validators';
 
 /**
@@ -28,12 +29,19 @@ function validateProductOrThrow(body: Record<string, unknown>, requireId = false
  * The price floor applies to the admin editor too. It is the same money, and a
  * guard that only the API enforces is a guard with a second door.
  */
-function assertFloor(db: ReturnType<typeof getDb>, id: number, priceCents: number) {
-	const row = db.prepare('SELECT floor_price_cents AS f FROM products WHERE id = ?').get(id) as
-		| { f: number | null }
-		| undefined;
+function assertFloor(
+	db: ReturnType<typeof getDb>,
+	id: number,
+	priceCents: number,
+	variantsJson: string | null
+) {
+	const row = db
+		.prepare('SELECT floor_price_cents AS f, variant_floors_json AS vf FROM products WHERE id = ?')
+		.get(id) as { f: number | null; vf: string | null } | undefined;
 	try {
 		assertPriceAtOrAboveFloor(priceCents, row?.f ?? null);
+		// The variants JSON holds a second price per size, which checkout honours.
+		assertVariantPricesAtOrAboveFloor(variantsJson, row?.f ?? null, row?.vf ?? null);
 	} catch (err) {
 		if (err instanceof ValidationError)
 			throw error(err.status as NumericRange<400, 599>, err.message);
@@ -97,7 +105,7 @@ export async function PUT({ request, cookies }) {
 	const validated = validateProductOrThrow(body, true);
 	const db = getDb();
 	assertDrinkCategoryUnchanged(db, validated.id!, validated.category);
-	assertFloor(db, validated.id!, validated.price_cents);
+	assertFloor(db, validated.id!, validated.price_cents, validated.variants);
 	const stockQuantity =
 		body.stock_quantity !== undefined
 			? body.stock_quantity === null

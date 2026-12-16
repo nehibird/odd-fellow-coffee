@@ -541,3 +541,90 @@ describe('review fixes', () => {
 		).toBe('0');
 	});
 });
+
+describe('variant floors through the catalog (live-verification finding)', () => {
+	const liveVariants = JSON.stringify({
+		sizes: [
+			{ name: '8oz', price_cents: 1399 },
+			{ name: '16oz', price_cents: 2599 }
+		],
+		grinds: ['Whole Bean']
+	});
+
+	function seedCoffee(): number {
+		const r = db
+			.prepare(
+				`INSERT INTO products (name, category, price_cents, variants, floor_price_cents, variant_floors_json, active, subscribable)
+				 VALUES ('Coffee', 'coffee', 1399, ?, 1300, '{"8oz":1300,"16oz":2500}', 1, 1)`
+			)
+			.run(liveVariants);
+		return Number(r.lastInsertRowid);
+	}
+
+	it('refuses a variant rewrite that undercuts the 16oz floor', () => {
+		const id = seedCoffee();
+		const sneaky = JSON.stringify({
+			sizes: [
+				{ name: '8oz', price_cents: 1399 },
+				{ name: '16oz', price_cents: 500 }
+			]
+		});
+		expect(() => updateProduct(db, meta, id, { variants: sneaky })).toThrow(/16oz/);
+		expect(
+			(db.prepare('SELECT variants AS v FROM products WHERE id = ?').get(id) as { v: string }).v
+		).toBe(liveVariants);
+	});
+
+	it('accepts a variant rewrite at or above each floor', () => {
+		const id = seedCoffee();
+		const raised = JSON.stringify({
+			sizes: [
+				{ name: '8oz', price_cents: 1450 },
+				{ name: '16oz', price_cents: 2700 }
+			]
+		});
+		expect(updateProduct(db, meta, id, { variants: raised }).variants).toBe(raised);
+	});
+
+	it('applies the product floor to a NEW variant that has no floor of its own', () => {
+		const id = seedCoffee();
+		const added = JSON.stringify({ sizes: [{ name: '12oz', price_cents: 900 }] });
+		expect(() => updateProduct(db, meta, id, { variants: added })).toThrow(/12oz/);
+	});
+
+	it('enforces variant floors on CREATE as well', () => {
+		expect(() =>
+			createProduct(db, meta, {
+				name: 'Single Origin',
+				category: 'coffee',
+				price_cents: 1500,
+				floor_price_cents: 1500,
+				variants: JSON.stringify({ sizes: [{ name: '8oz', price_cents: 900 }] })
+			})
+		).toThrow(/8oz/);
+		expect(productCount()).toBe(0);
+	});
+
+	it('refuses to let the API set variant floors at all', () => {
+		// Owner-only, like the money ceilings: a key that can write the floors it is
+		// checked against is not constrained by them.
+		const id = seedCoffee();
+		expect(() =>
+			updateProduct(db, meta, id, { variant_floors_json: '{"16oz":1}' } as never)
+		).toThrow(/not writable/i);
+		expect(
+			(
+				db.prepare('SELECT variant_floors_json AS f FROM products WHERE id = ?').get(id) as {
+					f: string;
+				}
+			).f
+		).toBe('{"8oz":1300,"16oz":2500}');
+	});
+
+	it('leaves the stored variants alone when the patch does not mention them', () => {
+		const id = seedCoffee();
+		expect(updateProduct(db, meta, id, { description: 'Roasted this week' }).variants).toBe(
+			liveVariants
+		);
+	});
+});

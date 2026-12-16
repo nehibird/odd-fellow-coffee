@@ -6,6 +6,8 @@ import { tmpdir } from 'os';
 import { applySchema, backfillPriceFloors, PRICE_FLOORS_BY_NAME } from './db';
 import {
 	ValidationError,
+	parseVariantPrices,
+	assertVariantPricesAtOrAboveFloor,
 	ProductValidationError,
 	validateProduct,
 	assertPriceAtOrAboveFloor,
@@ -209,6 +211,31 @@ describe('price floor backfill', () => {
 		expect(floorOf('Coffee - 16oz Bag')).toBe(2500);
 		expect(floorOf('Original Sourdough Loaf')).toBe(1000);
 		expect(floorOf('Triple Chocolate Sourdough Loaf')).toBe(1500);
+	});
+
+	it('backfills per-variant floors for the products that price inside variants', () => {
+		insert('Coffee', 1399);
+		backfillPriceFloors(db);
+		const stored = (
+			db.prepare("SELECT variant_floors_json AS f FROM products WHERE name = 'Coffee'").get() as {
+				f: string | null;
+			}
+		).f;
+		expect(JSON.parse(stored as string)).toEqual({ '8oz': 1300, '16oz': 2500 });
+	});
+
+	it('never overwrites variant floors an operator has already set', () => {
+		db.prepare(
+			"INSERT INTO products (name, category, price_cents, variant_floors_json) VALUES ('Coffee', 'coffee', 1399, '{\"16oz\":2700}')"
+		).run();
+		backfillPriceFloors(db);
+		expect(
+			(
+				db.prepare("SELECT variant_floors_json AS f FROM products WHERE name = 'Coffee'").get() as {
+					f: string;
+				}
+			).f
+		).toBe('{"16oz":2700}');
 	});
 
 	it('leaves an unknown product unconstrained', () => {
@@ -427,6 +454,83 @@ describe('drop timestamp shape (review MEDIUM)', () => {
 		expect(() => validateDrop(drop2({ pickup_start: 'whenever' }))).toThrow(ValidationError);
 		expect(validateDrop(drop2({ pickup_start: '2026-12-18T16:00' })).pickup_start).toBe(
 			'2026-12-18T16:00'
+		);
+	});
+});
+
+describe('variant price floors — the third door', () => {
+	// The live catalog sells ONE coffee product whose real prices live inside the
+	// variants JSON (8oz 1399, 16oz 2599). A floor checked only on
+	// products.price_cents is bypassed by rewriting variants, exactly as
+	// price_cents_override bypassed it from the drop side.
+	const liveVariants = JSON.stringify({
+		sizes: [
+			{ name: '8oz', price_cents: 1399 },
+			{ name: '16oz', price_cents: 2599 }
+		],
+		grinds: ['Whole Bean', 'Drip']
+	});
+
+	it('reads the priced variants out of the production shape', () => {
+		expect(parseVariantPrices(liveVariants)).toEqual([
+			{ name: '8oz', price_cents: 1399 },
+			{ name: '16oz', price_cents: 2599 }
+		]);
+	});
+
+	it('finds nothing to check in the seeded string shape or in junk', () => {
+		expect(parseVariantPrices('{"sizes":["8oz","16oz"]}')).toEqual([]);
+		for (const raw of [null, '', 'not json', '{}', '{"sizes":42}']) {
+			expect(parseVariantPrices(raw)).toEqual([]);
+		}
+	});
+
+	it('rejects a variant priced below its own floor', () => {
+		try {
+			assertVariantPricesAtOrAboveFloor(liveVariants, 1300, { '8oz': 1300, '16oz': 2500 });
+			assertVariantPricesAtOrAboveFloor(
+				JSON.stringify({ sizes: [{ name: '16oz', price_cents: 500 }] }),
+				1300,
+				{ '8oz': 1300, '16oz': 2500 }
+			);
+			throw new Error('should have thrown');
+		} catch (e) {
+			expect(e).toBeInstanceOf(ValidationError);
+			expect((e as ValidationError).status).toBe(422);
+			expect((e as Error).message).toMatch(/16oz/);
+			expect((e as Error).message).toMatch(/25\.00/);
+		}
+	});
+
+	it('falls back to the product floor for a variant with no floor of its own', () => {
+		expect(() =>
+			assertVariantPricesAtOrAboveFloor(
+				JSON.stringify({ sizes: [{ name: '12oz', price_cents: 900 }] }),
+				1300,
+				{ '8oz': 1300 }
+			)
+		).toThrow(/12oz/);
+	});
+
+	it('accepts prices at or above the floor', () => {
+		expect(() =>
+			assertVariantPricesAtOrAboveFloor(liveVariants, 1300, { '8oz': 1399, '16oz': 2599 })
+		).not.toThrow();
+	});
+
+	it('is unconstrained when no floor is set anywhere', () => {
+		expect(() => assertVariantPricesAtOrAboveFloor(liveVariants, null, null)).not.toThrow();
+	});
+
+	it('ignores a corrupt floor map rather than blocking every write', () => {
+		for (const map of ['not json', '[]', '{"8oz":"free"}', '{"8oz":-5}']) {
+			expect(() => assertVariantPricesAtOrAboveFloor(liveVariants, null, map)).not.toThrow();
+		}
+	});
+
+	it('still applies the product floor when the map is corrupt', () => {
+		expect(() => assertVariantPricesAtOrAboveFloor(liveVariants, 9999, 'not json')).toThrow(
+			/below the floor/
 		);
 	});
 });

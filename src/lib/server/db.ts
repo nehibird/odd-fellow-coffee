@@ -85,6 +85,9 @@ export function applySchema(db: Database.Database) {
 		'ALTER TABLE products ADD COLUMN stock_quantity INTEGER DEFAULT NULL',
 		// The least the owner will accept for an item. NULL = unconstrained.
 		'ALTER TABLE products ADD COLUMN floor_price_cents INTEGER DEFAULT NULL',
+		// Per-variant floors, e.g. {"8oz":1300,"16oz":2500}. The live coffee keeps its
+		// real prices INSIDE the variants JSON, so one column cannot express both.
+		'ALTER TABLE products ADD COLUMN variant_floors_json TEXT DEFAULT NULL',
 		'ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT',
 		'ALTER TABLE orders ADD COLUMN tracking_number TEXT',
 		// Event claim lifecycle. Additive so a database created by an earlier build
@@ -186,12 +189,33 @@ export const PRICE_FLOORS_BY_NAME: Readonly<Record<string, number>> = Object.fre
  * operator sets a floor through the API it is theirs, and a redeploy must not
  * reset it. Nothing is deleted and no price is touched.
  */
+/**
+ * Per-variant floors for the products whose real prices live in `variants`.
+ *
+ * `Coffee` (the only ACTIVE coffee in production) prices 8oz and 16oz inside
+ * that JSON, so the single `floor_price_cents` column cannot hold both $13 and
+ * $25. Without this the floor guard constrained only `price_cents` — the 8oz
+ * price — and a 16oz could be dropped to anything.
+ */
+export const VARIANT_FLOORS_BY_NAME: Readonly<Record<string, Record<string, number>>> =
+	Object.freeze({
+		Coffee: Object.freeze({ '8oz': 1300, '16oz': 2500 }),
+		'Coffee - 8oz Bag': Object.freeze({ '8oz': 1300 }),
+		'Coffee - 16oz Bag': Object.freeze({ '16oz': 2500 })
+	});
+
 export function backfillPriceFloors(db: Database.Database): void {
 	const stmt = db.prepare(
 		'UPDATE products SET floor_price_cents = ? WHERE name = ? AND floor_price_cents IS NULL'
 	);
+	const variantStmt = db.prepare(
+		'UPDATE products SET variant_floors_json = ? WHERE name = ? AND variant_floors_json IS NULL'
+	);
 	const apply = db.transaction(() => {
 		for (const [name, floor] of Object.entries(PRICE_FLOORS_BY_NAME)) stmt.run(floor, name);
+		for (const [name, floors] of Object.entries(VARIANT_FLOORS_BY_NAME)) {
+			variantStmt.run(JSON.stringify(floors), name);
+		}
 	});
 	apply();
 }
