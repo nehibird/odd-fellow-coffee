@@ -1112,3 +1112,71 @@ coverage keymanagement.ts 100% statements / 100% functions / 92.45% branches, al
 NEXT: address the review, then PR, squash-merge, deploy (NO schema change this time — web only),
 verify live: a child cannot exceed its parent, revoking a parent kills the subtree, a delegate
 cannot see or revoke the owner's key, and the plaintext never appears in `api_key_audit`.
+
+---
+
+## PR7 · MERGED `55033f6` (PR #26) — DEPLOYED AND VERIFIED LIVE
+
+Deploy 2026-12-16 14:30–14:34 UTC. No concurrent build. Backup
+`/root/ofc-backups/odd-fellow-20261216T143052Z.db` — integrity ok, 14 products / 5 subs / 12 keys.
+No schema change, so `web` only; the `admin` service runs from `admin/` and is unaffected. Shop 200,
+oddfellowcoffee.com 200, logs clean, `/api/v1/keys` and `/api/v1/products` both answer 401 rather
+than 404.
+
+**VERIFIED LIVE.** The parent key was minted directly in the DB; every child below was created
+THROUGH THE API, so the strict-subset rule is what was actually tested.
+
+| probe | result |
+|---|---|
+| child with a subset of the parent | **201**, plaintext returned once |
+| child exceeding the parent | **422** `scopes exceed parent key: charges:create` |
+| `charges:offsession` from a parent without it | **422** |
+| body nominating `parent_key_id` | **422** derived from the calling key |
+| `expires_at` in the past | **422** must be in the future |
+| no `Idempotency-Key` | **400** |
+| same key + same body | **200 replay**, same key id 14, no second key minted |
+| same key + DIFFERENT body | **422** already used with a different request |
+| child without `keys:read` calling GET | **403** |
+| manager revokes its PARENT | **404**, parent still active |
+| manager revokes a SIBLING | **404**, sibling still active |
+| parent revokes the manager | **200**, and the GRANDCHILD went to `revoked` with it |
+| the revoked key immediately after | **401** |
+
+**Subtree isolation, the headline property, proven on live data:**
+```
+parent  (13) sees: 13 14 15 16
+manager (15) sees: 15 16        <- not the parent (13), not the sibling (14)
+```
+
+**THE PLAINTEXT IS NOWHERE.** Both minted secrets were searched for across every store that could
+hold them, and every count was zero:
+
+| store | CHILD | MANAGER |
+|---|---|---|
+| `api_key_audit` (before_json + after_json) | 0 | 0 |
+| `idempotency_keys.response_json` | 0 | 0 |
+| `api_keys.key_hash` | 0 | 0 |
+| `docker compose logs web` | 0 | — |
+
+The `idempotency_keys` zero is the live proof of the deliberate choice in the route: the stored
+replay body carries `api_key: null` and says so, because storing the secret for replay would put it
+in the database in cleartext for seven days, which is what the rest of this module exists to
+prevent. A replay is worth less than that.
+
+All twelve probe keys from PR4 onward are now revoked; the rows are left in place.
+**Subscription 8 untouched**: active, 2339, next 2026-12-22.
+
+### Two DONE-list items closed
+
+- ✅ **A child key cannot exceed its parent** — proven live, 422 naming the excess scope.
+- ✅ **Revoking a parent kills the subtree** — proven live, grandchild included.
+
+### Carried forward (recorded in TASKS.md with reasons)
+
+- The pre-existing `/api/v1/[resource]` GET routes still call `authorize` bare, so under SQLITE_BUSY
+  they answer "this endpoint is misconfigured" instead of 503 + Retry-After. One line per route;
+  its own small PR.
+- Nothing caps delegation BREADTH. Pagination stops the response growing without bound, but the
+  ROWS still can. Needs a number from Nehemiah (100 is sane), to land with the API docs.
+
+NEXT: PR8 — API.md, and the steps for handing Caleb his key.
