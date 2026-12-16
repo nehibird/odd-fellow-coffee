@@ -20,6 +20,7 @@ import {
 	validateSlot,
 	validateDrop,
 	assertPriceAtOrAboveFloor,
+	assertVariantPricesAtOrAboveFloor,
 	mergeProductPatch,
 	type ValidatedSlot
 } from './validators';
@@ -61,6 +62,7 @@ export interface ProductRow {
 	active: number;
 	image: string | null;
 	floor_price_cents: number | null;
+	variant_floors_json: string | null;
 	stock_quantity: number | null;
 }
 
@@ -148,6 +150,9 @@ export function createProduct(
 	}
 	const floor = readFloorInput(body);
 	assertPriceAtOrAboveFloor(v.price_cents, floor);
+	// Variant floors are owner-only, so a new product has none yet; the product
+	// floor still applies to every priced variant.
+	assertVariantPricesAtOrAboveFloor(v.variants, floor, null);
 
 	const insert = db.transaction((): ProductRow => {
 		const result = db
@@ -186,6 +191,16 @@ export function updateProduct(
 		const existing = readProduct(db, id);
 		if (!existing) throw new ProductValidationError(404, 'id', 'Product not found');
 
+		// Owner-only, for the same reason the money ceilings are: a key that can write
+		// the floors it is checked against is not constrained by them.
+		if (Object.prototype.hasOwnProperty.call(patch, 'variant_floors_json')) {
+			throw new ProductValidationError(
+				422,
+				'variant_floors_json',
+				'Per-variant price floors are not writable through the API.'
+			);
+		}
+
 		if (Object.prototype.hasOwnProperty.call(patch, 'category')) {
 			assertDrinkBoundaryUnchanged(existing.category, String(patch.category));
 		}
@@ -210,6 +225,10 @@ export function updateProduct(
 		}
 
 		assertPriceAtOrAboveFloor(v.price_cents, floor);
+		// The variants JSON carries a SECOND price per size and checkout honours it,
+		// so the floor has to be enforced there too — otherwise rewriting variants
+		// walks straight around it.
+		assertVariantPricesAtOrAboveFloor(v.variants, floor, existing.variant_floors_json);
 
 		db.prepare(
 			`UPDATE products

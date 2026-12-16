@@ -391,3 +391,98 @@ export function validateDrop(body: Record<string, unknown>): ValidatedDrop {
 		status
 	};
 }
+
+/* --------------------------------------------------- variant price floors -- */
+
+export interface VariantPrice {
+	name: string;
+	price_cents: number;
+}
+
+/**
+ * The priced variants of a product, or an empty list.
+ *
+ * Production stores `{"sizes":[{"name":"8oz","price_cents":1399}, …]}` — a
+ * SECOND price for the same product, which checkout honours. The seeded shape is
+ * `{"sizes":["8oz","16oz"]}`, which carries no price and so has nothing to
+ * check. Anything unparseable yields an empty list: this reads data that is
+ * already stored, and throwing here would block a write over a row somebody else
+ * wrote badly.
+ */
+export function parseVariantPrices(raw: unknown): VariantPrice[] {
+	if (typeof raw !== 'string' || raw.trim() === '') return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	const sizes = (parsed as { sizes?: unknown } | null)?.sizes;
+	if (!Array.isArray(sizes)) return [];
+
+	const out: VariantPrice[] = [];
+	for (const size of sizes) {
+		if (size === null || typeof size !== 'object') continue;
+		const entry = size as { name?: unknown; price_cents?: unknown };
+		if (typeof entry.price_cents !== 'number' || !Number.isFinite(entry.price_cents)) continue;
+		out.push({ name: String(entry.name ?? ''), price_cents: entry.price_cents });
+	}
+	return out;
+}
+
+/** A `{"8oz":1300}` map of per-variant floors, ignoring anything malformed. */
+function parseVariantFloors(raw: unknown): Record<string, number> {
+	if (raw === null || raw === undefined) return {};
+	let parsed: unknown = raw;
+	if (typeof raw === 'string') {
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return {};
+		}
+	}
+	if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+
+	const out: Record<string, number> = {};
+	for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+		if (typeof value === 'number' && Number.isInteger(value) && value > 0) out[name] = value;
+	}
+	return out;
+}
+
+/**
+ * Enforce the floor on every PRICED VARIANT, not just on `products.price_cents`.
+ *
+ * Found by live verification: the only sellable coffee is one row whose 8oz and
+ * 16oz prices live in the variants JSON, so a floor checked only on the column
+ * could be walked around by rewriting that JSON — the same bypass
+ * `price_cents_override` opened from the drop side. A variant with no floor of
+ * its own falls back to the product floor, so a NEW size cannot be used to slip
+ * underneath either.
+ */
+export function assertVariantPricesAtOrAboveFloor(
+	variantsJson: unknown,
+	floorPriceCents: number | null | undefined,
+	variantFloors: unknown
+): void {
+	const variants = parseVariantPrices(variantsJson);
+	if (variants.length === 0) return;
+
+	const floors = parseVariantFloors(variantFloors);
+	for (const variant of variants) {
+		const floor = floors[variant.name] ?? floorPriceCents;
+		if (
+			typeof floor !== 'number' ||
+			!Number.isInteger(floor) ||
+			floor <= 0 ||
+			variant.price_cents >= floor
+		) {
+			continue;
+		}
+		throw new ValidationError(
+			422,
+			'variants',
+			`Variant "${variant.name}" at ${formatCents(variant.price_cents)} is below the floor of ${formatCents(floor)}`
+		);
+	}
+}
