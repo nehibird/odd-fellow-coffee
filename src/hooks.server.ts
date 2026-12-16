@@ -1,5 +1,11 @@
 import type { Handle } from '@sveltejs/kit';
-import { isUnguardedApiV1Response, unguardedApiV1Refusal, newRequestId } from '$lib/server/apiauth';
+import {
+	isUnguardedApiV1Response,
+	unguardedApiV1Refusal,
+	isAnonymousApiV1Write,
+	apiError,
+	newRequestId
+} from '$lib/server/apiauth';
 
 // Rate limiting for public endpoints
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
@@ -76,6 +82,27 @@ export const handle: Handle = async ({ event, resolve }) => {
 				}
 			}
 		}
+	}
+
+	// PRE-resolve floor: a mutating /api/v1 request carrying no credentials at all
+	// never reaches a handler. It cannot check SCOPE — the hook does not know which
+	// scope a route needs — so `withScope` remains the actual control. This only
+	// guarantees an anonymous write is refused BEFORE application code runs, rather
+	// than after it has already written.
+	if (
+		isAnonymousApiV1Write(
+			event.url.pathname,
+			event.request.method,
+			event.request.headers.get('authorization')
+		)
+	) {
+		return apiError(
+			401,
+			'missing_credentials',
+			'Authorization: Bearer <key> is required.',
+			newRequestId(),
+			{ 'www-authenticate': 'Bearer realm="odd-fellow-api"' }
+		);
 	}
 
 	let response = await resolve(event);

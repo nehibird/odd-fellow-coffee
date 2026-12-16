@@ -492,3 +492,80 @@ export function pruneAuditLog(
 	}
 	return removed;
 }
+
+export interface WriteContext {
+	key: ApiKey;
+	db: Database.Database;
+	requestId: string;
+}
+
+export interface ScopedEvent {
+	request: Request;
+	url: URL;
+	db: Database.Database;
+}
+
+/**
+ * Run a handler ONLY after authorization has succeeded.
+ *
+ * This is the primary control the structural guard in `hooks.server.ts` is not.
+ * That guard runs after `resolve()`, so for a mutation it withholds the RESPONSE
+ * while the write has already landed — fine for reads, useless for writes. Here
+ * the handler is literally unreachable until `authorize` returns ok, so there is
+ * nothing to withhold and nothing to undo.
+ *
+ * EVERY write route must go through this. A route that calls `authorize` by hand
+ * is one refactor away from someone moving the check below the mutation; a route
+ * that forgets it entirely is caught by the hooks backstop only after the damage.
+ *
+ * A handler throw becomes a generic 500 envelope. The exception text is logged
+ * with the request id and never returned — a SQL constraint message names columns
+ * and values, which is exactly what an error body should not carry.
+ */
+export async function withScope(
+	event: ScopedEvent,
+	scope: string,
+	handler: (ctx: WriteContext) => Promise<Response> | Response,
+	opts: AuthorizeOptions = {}
+): Promise<Response> {
+	const requestId = newRequestId();
+
+	// Throws on an undeclared scope — deliberately outside the try below, because a
+	// programmer error must surface as a 500 from the framework rather than be
+	// dressed up as a handled failure.
+	const auth = authorize(event.db, event.request.headers.get('authorization'), scope, {
+		...opts,
+		method: event.request.method,
+		path: event.url.pathname
+	});
+
+	if (!auth.ok) return apiFailure(auth, requestId);
+
+	try {
+		return await handler({ key: auth.key, db: event.db, requestId });
+	} catch (err) {
+		console.error(`/api/v1 handler failed [${requestId}] ${event.url.pathname}:`, err);
+		return apiError(500, 'internal_error', 'The request could not be completed.', requestId);
+	}
+}
+
+/**
+ * Pre-resolve check for mutating `/api/v1` requests: refuse one that carries no
+ * credentials at all before any handler runs.
+ *
+ * Cheap, and it means an entirely anonymous write never reaches application code.
+ * It cannot check SCOPE — the hook does not know which the route needs — so it is
+ * a floor, not the control. `withScope` is the control.
+ */
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function isAnonymousApiV1Write(
+	pathname: string,
+	method: string,
+	authHeader: string | null
+): boolean {
+	const inScope = pathname === API_V1_PREFIX || pathname.startsWith(`${API_V1_PREFIX}/`);
+	if (!inScope) return false;
+	if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
+	return parseBearer(authHeader) === null;
+}

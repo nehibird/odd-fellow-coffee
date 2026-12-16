@@ -19,6 +19,8 @@ import {
 	isUnguardedApiV1Response,
 	unguardedApiV1Refusal,
 	pruneAuditLog,
+	withScope,
+	isAnonymousApiV1Write,
 	apiError,
 	AUDIT_RETENTION_DAYS,
 	type ApiLimiters
@@ -632,5 +634,137 @@ describe('apiError — the general envelope', () => {
 		const res = apiError(429, 'rate_limited', 'slow', 'req-2', { 'retry-after': '30' });
 		expect(res.headers.get('retry-after')).toBe('30');
 		expect(res.headers.get('cache-control')).toBe('no-store');
+	});
+});
+
+describe('withScope — authorization is structurally PRIOR to the handler', () => {
+	const req = (headers: Record<string, string> = {}) =>
+		new Request('https://x/api/v1/products', { method: 'PATCH', headers });
+
+	it('does not run the handler at all when the key is missing', async () => {
+		// The gap this closes: the hooks guard runs AFTER resolve(), so it withholds
+		// the RESPONSE but the mutation has already landed. Here the handler is
+		// unreachable without authorization — there is nothing to withhold.
+		let ran = false;
+		const res = await withScope(
+			{ request: req(), url: new URL('https://x/api/v1/products'), db },
+			'products:write',
+			async () => {
+				ran = true;
+				return new Response('should never happen');
+			},
+			{ limiters, now }
+		);
+		expect(ran).toBe(false);
+		expect(res.status).toBe(401);
+	});
+
+	it('does not run the handler when the key lacks the scope', async () => {
+		const { plaintext } = mint(['products:read']);
+		let ran = false;
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async () => {
+				ran = true;
+				return new Response('should never happen');
+			},
+			{ limiters, now }
+		);
+		expect(ran).toBe(false);
+		expect(res.status).toBe(403);
+	});
+
+	it('runs the handler with the verified key once authorized', async () => {
+		const { plaintext, id } = mint(['products:write']);
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async ({ key, requestId }) => {
+				expect(key.id).toBe(id);
+				expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+				return apiSuccess({ done: true }, requestId);
+			},
+			{ limiters, now }
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ ok: true, data: { done: true } });
+	});
+
+	it('turns a handler throw into an envelope, never a raw stack', async () => {
+		const { plaintext } = mint(['products:write']);
+		const res = await withScope(
+			{
+				request: req({ authorization: `Bearer ${plaintext}` }),
+				url: new URL('https://x/api/v1/products'),
+				db
+			},
+			'products:write',
+			async () => {
+				throw new Error('SQLITE_CONSTRAINT: products.price_cents something secret');
+			},
+			{ limiters, now }
+		);
+		expect(res.status).toBe(500);
+		const body = await res.json();
+		expect(body.error.code).toBe('internal_error');
+		// The message must not carry the exception text.
+		expect(JSON.stringify(body)).not.toContain('SQLITE_CONSTRAINT');
+		expect(res.headers.get('x-request-id')).toBeTruthy();
+	});
+
+	it('still refuses an undeclared scope loudly rather than running the handler', async () => {
+		const { plaintext } = mint(['products:write']);
+		let ran = false;
+		await expect(
+			withScope(
+				{
+					request: req({ authorization: `Bearer ${plaintext}` }),
+					url: new URL('https://x/api/v1/products'),
+					db
+				},
+				'products:destroy',
+				async () => {
+					ran = true;
+					return new Response('no');
+				},
+				{ limiters, now }
+			)
+		).rejects.toThrow(/unknown scope/);
+		expect(ran).toBe(false);
+	});
+});
+
+describe('isAnonymousApiV1Write — the pre-resolve floor', () => {
+	it('flags a mutating /api/v1 request with no credentials', () => {
+		for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'patch'])
+			expect(isAnonymousApiV1Write('/api/v1/products', m, null)).toBe(true);
+	});
+
+	it('does not flag one that carries a bearer token', () => {
+		expect(isAnonymousApiV1Write('/api/v1/products', 'PATCH', 'Bearer abc')).toBe(false);
+	});
+
+	it('does not flag a malformed scheme as credentialled', () => {
+		// A Basic header is not credentials for this API; it must still be refused.
+		expect(isAnonymousApiV1Write('/api/v1/products', 'PATCH', 'Basic abc')).toBe(true);
+	});
+
+	it('leaves reads to withScope and the backstop', () => {
+		for (const m of ['GET', 'HEAD', 'OPTIONS'])
+			expect(isAnonymousApiV1Write('/api/v1/products', m, null)).toBe(false);
+	});
+
+	it('ignores everything outside /api/v1', () => {
+		for (const p of ['/api/checkout', '/api/admin/products', '/api/v1x/products', '/'])
+			expect(isAnonymousApiV1Write(p, 'POST', null)).toBe(false);
 	});
 });
