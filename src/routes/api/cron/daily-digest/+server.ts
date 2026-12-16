@@ -4,6 +4,7 @@ import { sendOwnerDailyDigest, sendDeliveryDayReminder } from '$lib/server/email
 import { env } from '$env/dynamic/private';
 import { isAuthenticated } from '$lib/server/auth';
 import { pruneAuditLog } from '$lib/server/apiauth';
+import { pruneIdempotencyKeys } from '$lib/server/idempotency';
 import { todayInChicago, isBeforeTodayChicago, formatDigestDate } from '$lib/server/dates';
 
 /**
@@ -39,6 +40,20 @@ export async function POST({ url, cookies }) {
 	} catch (e) {
 		console.error('api_key_audit prune failed (digest continues):', e);
 	}
+
+	// The idempotency sweep rides along for the same reason. `pruneIdempotencyKeys`
+	// was written with a 7-day window and then never wired to anything, so keys were
+	// honoured FOR EVER: reusing `nightly-invoice` a month later with a different
+	// amount answered 422, and reusing it with the same body silently replayed a
+	// month-old response instead of charging. A retention policy that exists only in
+	// a comment is not a retention policy.
+	try {
+		const pruned = pruneIdempotencyKeys(db, now);
+		if (pruned > 0)
+			console.log(`idempotency_keys: pruned ${pruned} rows past the retention window`);
+	} catch (e) {
+		console.error('idempotency_keys prune failed (digest continues):', e);
+	}
 	// Chicago, not UTC. The container clock is UTC, so between 6pm and midnight CT
 	// `new Date().toISOString()` is already tomorrow — the digest would skip a day
 	// of deliveries and then report them as overdue.
@@ -52,14 +67,16 @@ export async function POST({ url, cookies }) {
 	// and no reminder was sent for the following 13 days while Stripe kept billing
 	// weekly. An overdue delivery is the single most important thing this email can
 	// say, so it is now `<= ?`, ordered oldest first.
-	const dueSubs = db.prepare(
-		`SELECT s.*, p.name as product_name FROM subscriptions s
+	const dueSubs = db
+		.prepare(
+			`SELECT s.*, p.name as product_name FROM subscriptions s
 		 LEFT JOIN products p ON p.id = s.product_id
 		 WHERE s.status = 'active'
 		   AND s.next_delivery_date IS NOT NULL
 		   AND s.next_delivery_date <= ?
 		 ORDER BY s.next_delivery_date ASC`
-	).all(today) as any[];
+		)
+		.all(today) as any[];
 
 	if (dueSubs.length === 0) {
 		return json({ ok: true, message: 'No deliveries today', sent: 0 });
@@ -81,7 +98,11 @@ export async function POST({ url, cookies }) {
 		try {
 			let parsedAddr = null;
 			if (sub.shipping_address) {
-				try { parsedAddr = JSON.parse(sub.shipping_address); } catch { /* ignore */ }
+				try {
+					parsedAddr = JSON.parse(sub.shipping_address);
+				} catch {
+					/* ignore */
+				}
 			}
 			await sendDeliveryDayReminder(
 				sub.customer_email,
@@ -100,10 +121,14 @@ export async function POST({ url, cookies }) {
 	try {
 		const ownerEmail = getSetting('owner_notification_email');
 		if (ownerEmail) {
-			const deliveries = dueSubs.map(sub => {
+			const deliveries = dueSubs.map((sub) => {
 				let parsedAddr = null;
 				if (sub.shipping_address) {
-					try { parsedAddr = JSON.parse(sub.shipping_address); } catch { /* ignore */ }
+					try {
+						parsedAddr = JSON.parse(sub.shipping_address);
+					} catch {
+						/* ignore */
+					}
 				}
 				return {
 					customerEmail: sub.customer_email,
