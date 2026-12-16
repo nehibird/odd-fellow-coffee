@@ -983,3 +983,71 @@ NEXT: address the review, then `/security-scan` (PR6 requires it), clear every C
 squash-merge, deploy (schema change — BOTH services), verify live. The live probe must cover the
 ceilings, a missing Idempotency-Key, a replayed key, a key reused with a different body, and
 `charges:offsession` being withheld — all WITHOUT a real-card transaction.
+
+---
+
+## PR6 · MERGED `afd7f66` (PR #25) — DEPLOYED AND VERIFIED LIVE
+
+Deploy 2026-12-16 13:52–13:56 UTC. No concurrent build. Backup
+`/root/ofc-backups/odd-fellow-20261216T135257Z.db` — integrity ok, 14 products / 5 subs /
+47 orders (5 subs because PR5's probe row 9 is still there, canceled). `rsync -az` src only.
+Rebuild web, restart admin (schema change ⇒ both). `api_charges` present with all twelve columns;
+all three ceilings seeded — `max_charge_cents` 20000, `max_24h_cents` 50000,
+`max_24h_refund_cents` 100000. Shop 200, admin 302, oddfellowcoffee.com 200, logs clean.
+`GET /api/v1/subscriptions` and `/api/v1/products` still answer 401, so the new
+`charges/[action]` route did not disturb the shipped reads.
+
+**THE ACCEPT PATH WAS NEVER CALLED LIVE, deliberately.** The live key is `sk_live`. Every probe
+below refuses BEFORE Stripe is reached, and that is asserted rather than assumed:
+**`api_charges` held 0 rows before and 0 rows after**, and `idempotency_keys` 0, so no claim was
+stranded either.
+
+| probe | result |
+|---|---|
+| no `Idempotency-Key` header | **400** |
+| blank `Idempotency-Key` | **400** |
+| 300-character `Idempotency-Key` | **400** at most 255 |
+| $200.01 | **422** `exceeds the single-charge ceiling of $200.00` |
+| zero amount | **422** |
+| fractional amount | **422** |
+| $1.00 against a temporarily-lowered $0.01 rolling ceiling | **422**, setting restored and re-read |
+| nested `payment_method.card.cvc` | **422** card details never accepted |
+| PAN in `description` | **422** |
+| PAN with spaces inside a sentence | **422** |
+| 16-digit NON-card order number in `description` | **422 for the CEILING, not the card** — the Luhn check does not false-positive on arbitrary long digits |
+| off-session with only `charges:create` | **403** needs `charges:offsession` |
+| refund with only `charges:create` | **403** needs `charges:refund` |
+| unknown action `charge` | **404** |
+| action named `constructor` | **404** |
+| `settings:write` → `max_charge_cents` | **422**, value unchanged |
+| `settings:write` → `max_24h_cents` | **422**, value unchanged |
+| `settings:write` → `max_24h_refund_cents` | **422**, value unchanged |
+| anonymous | **401** + `www-authenticate`, `x-frame-options: DENY` |
+| revoked key | **401** `revoked_key` |
+| **expired key** | **401 `expired_key`** |
+
+**Two items the DONE list had been owing are now closed.** The **expired-key 401** was the last
+unproven one of the four (403 / revoked 401 / expired 401 / over-budget 429). And the money rate
+bucket proved itself again unprompted: the first probe run tripped **429** on its eleventh
+money-bucket request of the minute, which is why two assertions had to be re-run. The limiter is
+keyed per API key, so a fresh key gave a clean bucket rather than waiting — worth remembering.
+
+Note the ORDER that 429 revealed: `authorize` rate-limits BEFORE it checks scope, so an
+over-budget request on an endpoint the key lacks returns 429, not 403. That is deliberate and
+documented in `apiauth.ts`, but it means a scope probe must stay inside the budget to prove
+anything.
+
+`api_key_audit` has a row for every call with the right `scope_used`. **Subscription 8 untouched.**
+
+### Still NOT proven live, and it cannot be from here
+
+- **No charge, invoice or refund has ever been created through this API.** The accept paths are
+  covered only by unit tests against the injected fake client. The first real call will be the
+  first time `invoices.create`, `paymentIntents.create` or `refunds.create` is sent in anger.
+  **Do that together with Nehemiah on Stripe TEST keys before Caleb is granted `charges:create`.**
+- **The idempotent REPLAY of a stored response** needs a completed charge to replay, so it is
+  tested but not live-proven. The live probes did confirm the half that is reachable: a claim
+  released after a refusal leaves no row behind, so a key can be reused after a 4xx.
+
+NEXT: PR7 — key management and delegation (`keys:create`, `keys:read`, strict-subset enforcement,
+revoke cascade, plaintext shown once and never logged).
