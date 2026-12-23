@@ -1,0 +1,24 @@
+{
+	"name": "odd-fellow-mcp",
+	"version": "1.0.0",
+	"private": true,
+	"description": "MCP server exposing the Odd Fellow Coffee Operator API as read-only tools.",
+	"type": "module",
+	"bin": {
+		"odd-fellow-mcp": "./bin/odd-fellow-mcp.js"
+	},
+	"engines": {
+		"node": ">=20"
+	},
+	"scripts": {
+		"start": "node bin/odd-fellow-mcp.js",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"@modelcontextprotocol/sdk": "1.32.2",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"vitest": "^3.2.4"
+	}
+}
