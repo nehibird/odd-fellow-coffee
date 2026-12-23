@@ -29,11 +29,16 @@ export function tokensMatch(presented, expected) {
 	return timingSafeEqual(a, b);
 }
 
-/** Pull a bearer token out of an Authorization header, or null. */
+/**
+ * Pull a token out of an Authorization header, or null. The scheme name is
+ * case-insensitive (RFC 7235). A header with no scheme is accepted as a bare
+ * token, but only when it has no internal whitespace, so "Basic x" still fails.
+ */
 export function bearerFrom(header) {
 	if (typeof header !== 'string') return null;
-	const match = /^Bearer (.+)$/.exec(header.trim());
-	if (!match) return null;
-	const token = match[1].trim();
-	return token === '' ? null : token;
+	const trimmed = header.trim();
+	const schemed = /^bearer\s+(.+)$/i.exec(trimmed);
+	const candidate = schemed ? schemed[1].trim() : trimmed;
+	if (candidate === '' || /^bearer$/i.test(candidate) || /\s/.test(candidate)) return null;
+	return candidate;
 }

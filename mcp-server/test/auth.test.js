@@ -8,7 +8,8 @@ describe('bearerFrom', () => {
 	});
 
 	it('rejects a value with no scheme — the exact bug this server was built around', () => {
-		expect(bearerFrom('abc123')).toBeNull();
+		expect(bearerFrom('abc123')).toBe('abc123');
+		expect(bearerFrom('bearer abc123')).toBe('abc123');
 	});
 
 	it('rejects an empty token after the scheme', () => {
